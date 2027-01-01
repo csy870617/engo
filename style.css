@@ -1374,3 +1374,17 @@ html.tutor-lock header { visibility: hidden; }   /* 튜터 화면에 가려진 �
 .talk-room.wide .talk-hero { align-self: start; height: var(--wide-hero-h, auto); }
 .talk-room.lobby, .talk-room.stage { max-width: none; }   /* 펼친 폴더블·태블릿 세로 화면도 가득 (가운데 좁은 칸으로 남지 않게) */
 .talk-avatar .tutor-act-clip { transition: opacity 0.45s ease; }   /* 반응 영상은 천천히 겹쳐 바뀐다 (자세 차이가 보이지 않게) */
+/* 자막: 튜터가 아직 말하지 않은 곳은 흐리게 (목소리를 따라 진해진다) */
+.tutor-yet { opacity: 0.5; }
+/* 설정 판: 줄 아래 설명 · 튜터가 기억하는 것 */
+.call .tutor-set-tip { margin: -6px 0 0; padding-bottom: 13px; border-bottom: 1px solid #eef0f4; font-size: 0.76rem; line-height: 1.5; color: var(--t-sub); }
+.call .call-set-row:has(+ .tutor-set-tip:not(.hidden)) { border-bottom: none; }
+.call .tutor-set-tip:has(+ .tutor-mem-list:not(.hidden)) { border-bottom: none; padding-bottom: 0; }
+.tutor-set-tip.hidden { display: none; }
+.call .tutor-mem-list { margin-top: 8px; padding: 10px 14px; border-radius: 16px; background: #f7f8fb; border: 1px solid #eef0f4; }
+.tutor-mem-list.hidden { display: none; }
+.tutor-mem-empty { color: var(--t-sub); font-size: 0.82rem; line-height: 1.5; }
+.tutor-mem-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-bottom: 6px; font-size: 0.86rem; }
+.tutor-mem-clear { padding: 6px 2px; border: none; background: none; color: var(--t-blue); font: inherit; font-size: 0.78rem; font-weight: 600; cursor: pointer; }
+.tutor-mem-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 7px 0; border-top: 1px solid #e9ecf2; font-size: 0.88rem; line-height: 1.45; }
+.tutor-mem-row span { min-width: 0; overflow-wrap: anywhere; }
