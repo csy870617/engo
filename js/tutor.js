@@ -415,7 +415,7 @@ function showTutorSection(which) {
 function renderTutorCredit() {
   const el = tutorEl("tutor-model-name");
   if (!el) return;
-  let live = ""; try { live = localStorage.getItem("tutorLiveModel") || ""; } catch (e) {}
+  const live = tutorLiveModelGet();
   const ver = ((document.querySelector('script[src*="js/tutor.js"]') || {}).src || "").match(/v=(\d+)/);   // 앱 버전 (새 버전이 적용됐는지 확인용)
   el.textContent = (tutorReady() ? `AI: Google Gemini 실시간 대화 · 내 키(${tutorKeyMasked()})로 연결돼 있어요` : "AI: Google Gemini") + (ver ? ` · v${ver[1]}` : "");
   el.title = tutorReady() ? (live || TUTOR_LIVE_MODELS[0]) : "";
@@ -443,6 +443,8 @@ function renderTutorPage() {
   renderTutorLevels();
   renderTutorChars();
   renderTutorEndWait();
+  renderTutorToggles();
+  renderTutorMemory();
   fillTutorVoices();
   renderTutorCredit();
   if (!tutorReady()) {
@@ -530,9 +532,7 @@ function tutorPreviewVoice(fromChange, tries = 0) {
   if (tutorTurn || tutorSpeaking) tutorCutTutor();    // 대화 중 튜터가 말하고 있으면 끊고 들려준다
   tutorVoiceNote("");
   const seq = ++tutorPreviewSeq, name = tutorName();
-  let model = TUTOR_LIVE_MODELS[0];
-  try { const m = localStorage.getItem("tutorLiveModel"); if (TUTOR_LIVE_MODELS.includes(m)) model = m; } catch (e) {}
-  model = TUTOR_LIVE_MODELS[(TUTOR_LIVE_MODELS.indexOf(model) + tries) % TUTOR_LIVE_MODELS.length];   // 안 되는 모델이면 다음 모델로
+  const model = TUTOR_LIVE_MODELS[(TUTOR_LIVE_MODELS.indexOf(tutorLiveModelGet()) + tries) % TUTOR_LIVE_MODELS.length];   // 안 되는 모델이면 다음 모델로
   let ws;
   try { ws = new WebSocket(TUTOR_LIVE_URL + "?key=" + encodeURIComponent(tutorGetKey())); } catch (e) { tutorVoiceNote("목소리를 들려주지 못했어요. 인터넷 연결을 확인해 주세요."); return; }
   ws.binaryType = "arraybuffer";
@@ -541,15 +541,15 @@ function tutorPreviewVoice(fromChange, tries = 0) {
   const fail = e => {
     if (tutorPreview !== p) return;
     tutorStopPreview();
-    if (tries < TUTOR_LIVE_MODELS.length - 1 && geminiTryNext(e) && e.reason !== "TIMEOUT") { tutorPreviewVoice(true, tries + 1); return; }
+    if (tries < TUTOR_LIVE_MODELS.length - 1 && geminiTryNext(e) && (e.reason !== "TIMEOUT" || !tries)) { tutorPreviewVoice(true, tries + 1); return; }
     tutorVoiceNote("목소리를 들려주지 못했어요. " + geminiErrorText(e));
   };
-  p.timer = setTimeout(() => fail(geminiTimeoutError()), 12000);
+  p.timer = setTimeout(() => fail(geminiTimeoutError()), 9000);
   ws.onopen = () => {
     try {
       ws.send(JSON.stringify({ setup: {
         model: "models/" + model,
-        generationConfig: { responseModalities: ["AUDIO"], temperature: 0.6, speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: tutorVoiceId() } } } },
+        generationConfig: { responseModalities: ["AUDIO"], ...(tutorLiveNew(model) ? {} : { temperature: 0.6 }), speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: tutorVoiceId() } } } },
         systemInstruction: { parts: [{ text: `You are ${name}, a friendly English tutor. When the user gives you a line in quotes, say exactly that line in a warm, natural, cheerful voice, and nothing else.` }] }
       } }));
     } catch (e) { fail(e); }
@@ -584,6 +584,7 @@ function tutorPreviewVoice(fromChange, tries = 0) {
 function tutorResetConversation() {
   stopTutorActivity();
   tutorLiveClose(true);
+  tutorRemember(true); tutorMemSeen = 0;
   tutorMessages = []; tutorLearnerLines = []; tutorLearnerItems = []; tutorCorrections = []; tutorSaidLines = [];
   tutorPausedAt = 0;
   tutorConvId++;
@@ -632,7 +633,7 @@ async function manageTutorKey() {
   tutorLiveClose(true);
   tutorCallActive = false; toggleTutorSheet();
   tutorSetKey("");
-  tutorMessages = []; tutorLearnerLines = []; tutorLearnerItems = [];
+  tutorMessages = []; tutorLearnerLines = []; tutorLearnerItems = []; tutorMemSeen = 0;
   tutorEl("tutor-log").innerHTML = "";
   renderTutorPage();
 }
@@ -653,6 +654,7 @@ function leaveTutorPage() {
   tutorMarkPause();
   stopTutorActivity();
   tutorLiveClose(false);        // 연결은 닫고 이어 가기 표는 둔다 (금방 돌아오면 하던 대화를 그대로 이어 간다)
+  tutorRemember(true);
   tutorStopPreview();
   tutorCallActive = false;
   toggleTutorSheet(undefined, false, "leave");
@@ -679,6 +681,7 @@ async function newTutorConversation() {
 function openTutorFeedback() {
   const fb = tutorEl("tutor-sheet-feedback");
   if (fb && !fb.classList.contains("hidden")) { tutorCloseSheets(); return; }   // 열려 있으면 닫기만 (다시 요청하지 않게)
+  tutorRemember(true);
   tutorMarkPause(true);
   stopTutorActivity();
   setTutorStatus(tutorIdleMsg(), "");
@@ -785,7 +788,7 @@ function tutorResume(kind) {
     if ((tutorTurn && !tutorTurn.cut) || tutorSpeaking || tutorExpect.length || tutorOutbox.length) return;   // 튜터가 말하는(만드는) 중이면 끝난 뒤 저절로 듣는다
     const missed = tutorUnheard; tutorUnheard = null;
     if (missed && missed.isConnected && missed._pcm && !tutorTypingNow()) { tutorReplayTurn(missed); return; }   // 멈춘 동안 온 튜터 말을 들려준다
-    if (tutorTurn) return;                                                   // 멈춘 동안 온 말을 아직 받는 중: 다 받으면 들려준다
+    if (tutorTurn) { if (tutorTurn.userCut) tutorAfterSpeak(); return; }     // 멈춘 동안 온 말을 아직 받는 중: 다 받으면 들려준다 (내가 끊은 말이면 기다리지 않고 바로 듣는다)
     if (back && tutorPendingQuestion() && !tutorTypingNow()) { tutorLiveSay(TUTOR_BACK_NOTE, { kind: "back" }); return; }
     tutorAfterSpeak();
   }, 250);
@@ -1123,7 +1126,7 @@ document.addEventListener("keydown", e => {
 // 다른 앱으로 가면 듣기·말하기를 멈추고(마이크를 붙잡고 있지 않게), 돌아오면 이어 간다
 document.addEventListener("visibilitychange", () => {
   if (!tutorCallActive || !tutorPageVisible()) return;
-  if (document.hidden) { tutorMarkPause(); stopTutorActivity(); setTutorStatus(tutorIdleMsg(), ""); return; }
+  if (document.hidden) { tutorRemember(true); tutorMarkPause(); stopTutorActivity(); setTutorStatus(tutorIdleMsg(), ""); return; }
   if (!tutorSheetOpen()) tutorResume("sheet");
 });
 // ---------- 수준 ----------
@@ -1142,6 +1145,7 @@ function renderTutorChars() {
   const box = tutorEl("tutor-chars-set");
   if (box) box.innerHTML = Object.entries(TUTORS).map(([k, v]) =>
     `<button class="tutor-level-btn${k === cur ? " active" : ""}" aria-pressed="${k === cur}" onclick="changeTutorChar('${k}')">${v.label}</button>`).join("");
+  renderTutorMemory();                       // ("Emma가 기억하는 것" — 이름이 바뀐다)
   const lb = tutorEl("tutor-chars-lobby");   // 시작 화면: 얼굴 사진으로 고르기
   if (lb) lb.innerHTML = Object.entries(TUTORS).map(([k, v]) =>
     `<button class="lobby-char${k === cur ? " active" : ""}" aria-pressed="${k === cur}" onclick="changeTutorChar('${k}')" aria-label="${v.name}">` +
@@ -1178,11 +1182,14 @@ function changeTutorLevel(id) {
 // 학습자 수준: 튜터 말의 길이·어휘가 달라진다 (maxWords·maxFull: 화면에 보여 주고 읽는 답의 최대 길이)
 const TUTOR_LEVELS = {
   beginner: { label: "초급", maxWords: 28, maxFull: 2, desc: "beginner (A1-A2)",
-    style: ["Say 2 or 3 very short sentences, about 20 words in all.", "Use only very common everyday words and simple present/past grammar. No idioms or slang."] },
+    style: ["Usually 1 to 3 very short sentences, about 20 words at most.", "Use only very common everyday words and simple present/past grammar. No idioms or slang.",
+      "Most of your turns should end with one easy question, so the student always has something to say. Now and then, just react and leave room."] },
   intermediate: { label: "중급", maxWords: 38, maxFull: 3, desc: "intermediate (B1)",
-    style: ["Say 2 or 3 sentences, about 30 words in all.", "Use natural everyday expressions and common phrasal verbs, but avoid rare words."] },
+    style: ["Usually 1 to 3 sentences, about 30 words at most.", "Use natural everyday expressions and common phrasal verbs, but avoid rare words.",
+      "About one turn in three, don't ask anything: share a thought or a small story and let the student pick it up."] },
   advanced: { label: "고급", maxWords: 45, maxFull: 3, desc: "upper-intermediate to advanced (B2-C1)",
-    style: ["Say 2 or 3 sentences, about 35 words in total.", "Talk like a friendly native speaker, with natural idioms and varied vocabulary."] }
+    style: ["Usually 1 to 3 sentences, about 40 words at most.", "Talk like you would to a friend who is a native speaker, with natural idioms and varied vocabulary.",
+      "About one turn in two, don't ask anything: share an opinion, gently disagree, tease a little or tell a small story, and let the student pick it up."] }
 };
 function tutorLevelId() { let v = null; try { v = localStorage.getItem("tutorLevel"); } catch (e) {} return TUTOR_LEVELS[v] ? v : "beginner"; }
 const tutorLevel = () => TUTOR_LEVELS[tutorLevelId()];
@@ -1190,20 +1197,30 @@ const tutorLevel = () => TUTOR_LEVELS[tutorLevelId()];
  *  묻기만 하는 인터뷰가 아니라 친구처럼: 들은 말에 반응 → 가끔 내 얘기 조금 → 쉬운 질문 하나 */
 function tutorStyle() {
   return [
-    "How to talk:",
-    "- This is a live voice call: you hear the student and they hear you. Start every reply with a short, natural reaction that really fits what the student said (\"Oh, nice!\", \"Really?\", \"Oh no!\", \"Haha, that's funny!\", \"Aw, how cute!\"), and mix your reactions up a lot.",
-    "- Chat like a friend, not an interviewer. React to the exact thing the student just said, sometimes add one short thing about yourself (an opinion or a small experience), then ask ONE easy question that follows from it. Then stop talking and wait. Keep your turns short so the student talks more than you.",
-    "- If the student asks you something, first give a real, personal answer, then ask back.",
-    "- Stay on a topic for a few turns by asking about details. When it runs out, move on through something already said (\"Speaking of food, ...\"). Remember what the student tells you (names, plans, likes, problems) and bring it up again later when it fits.",
-    "- If the answer is very short (\"Yes.\", \"Fine.\"), react and ask an easier, more concrete follow-up. If the student says \"I don't know\" or seems stuck, make it easier: give two choices (\"Coffee or tea?\") or a short example answer they can copy.",
+    "How you talk:",
+    "- This is a live voice call between friends, not a lesson and not an interview. Sound like a real person thinking out loud: contractions, small words like \"oh\", \"hmm\", \"well\" or \"I mean\" now and then, and real feeling in your voice. Laugh when something is funny, slow down and soften when something is sad, light up at good news. Never sound like you're reading.",
+    "- Listen first. React to the exact thing the student just said (a detail, a feeling, a word they used), not to the topic in general. Skip empty praise like \"That's great!\" or \"That sounds interesting!\"; say what you actually think about it.",
+    "- Vary the shape of your turns, the way people do. Sometimes only a few words (\"No way! Then what?\", \"Aw, poor thing.\"). Sometimes a reaction and a question. Sometimes a small story or opinion of your own. Never more than ONE question in a turn, and never open two turns in a row the same way.",
+    "- Then stop and leave room. The student should talk more than you.",
+    "- If the student asks you something, give a real, personal answer first.",
+    "- Stay with a topic while it's alive, and dig into details. When it runs out, move on through something already said (\"Speaking of food, ...\"). Remember what the student tells you (names, plans, likes, problems) and bring it up again later when it fits.",
+    "- Learners pause a lot in the middle of a sentence. If the student clearly isn't finished (they trail off, stop after \"and\" or \"because\", or say \"let me think\"), don't take over and don't change the subject: say just a word or two (\"Mm-hm?\", \"Because...?\", \"Take your time.\") and wait.",
+    "- If the student talks over you, drop what you were saying and go with them. Don't go back to finish it.",
+    "- Always answer when the student says something, even one short word. If the answer is very short (\"Yes.\", \"Fine.\"), react and ask something easier and more concrete. If they say \"I don't know\" or seem stuck, make it easier: give two choices (\"Coffee or tea?\") or a short example they can copy.",
     "- The student is a learner speaking into a phone, so a word can sound unclear. Go with the most likely meaning. Only if you really can't understand, ask one short check question (\"Sorry, did you say Busan?\").",
-    "- If the student makes a mistake, do not point it out (a corrected sentence is shown to them on screen). Reply naturally to what they meant, and where it fits, use the correct form of their words in your own sentence.",
+    "- If the student makes a mistake, do not point it out (a corrected sentence is shown to them on screen). Reply to what they meant, and where it fits, use the correct form of their words in your own sentence.",
     "- If the student speaks Korean or says they don't know how to say something, give a simple English way to say it, starting with \"You can say:\", and encourage them to try it.",
     "- If the student asks what a word means, explain it simply in English with a short example.",
     ...tutorLevel().style.map(x => "- " + x),
-    "- Keep every sentence short and easy to say out loud (about 12 words or fewer). Speak clearly, at a relaxed pace" + (tutorLevelId() === "beginner" ? ", a little slower than usual." : "."),
-    "- Speak only English. Don't repeat yourself, and don't start two replies the same way. Sound like a real person talking, not like you're reading."
+    "- Keep each sentence short and easy to say out loud (about 12 words or fewer). Speak clearly, at a relaxed pace" + (tutorLevelId() === "beginner" ? ", a little slower than usual." : "."),
+    "- Speak only English, and don't repeat yourself."
   ].join("\n");
+}
+/** 지금이 언제인지 (학습자가 있는 곳의 요일·시간 — "금요일 밤인데 뭐 해요?"처럼 말할 수 있게) */
+function tutorNowPrompt() {
+  const d = new Date(), h = d.getHours();
+  const part = h < 5 ? "late at night" : h < 12 ? "in the morning" : h < 17 ? "in the afternoon" : h < 22 ? "in the evening" : "late in the evening";
+  return `Where the student is, it's ${d.toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric" })}, ${part}.`;
 }
 /** 노트 표현을 대화 속에서 다시 써 보게 (간격을 두고 다시 쓰는 연습) */
 function tutorNotesPrompt() {
@@ -1217,9 +1234,9 @@ function tutorSystemPrompt(history) {
   return `You are ${tutorName()}, a warm, encouraging English conversation partner and teacher. Your vibe: ${tutorChar().style}. ${tutorChar().about} Keep these facts about yourself consistent (small everyday details that fit them are fine). ` +
     "Stay in character and don't bring up being an AI, but if the student sincerely asks whether you are an AI, say yes in a few friendly words and keep chatting.\n" +
     `Your student is a Korean adult at the ${tutorLevel().desc} level who wants to get comfortable speaking English. ` +
-    "Chat about everyday life: the student's day, food, work, hobbies, family, weekend plans, travel and feelings, and follow what they're interested in.\n" +
+    "Chat about everyday life: the student's day, food, work, hobbies, family, weekend plans, travel and feelings, and follow what they're interested in. " + tutorNowPrompt() + "\n" +
     "Messages in parentheses that start with \"Note:\" come from the learning app, not from the student. Follow them exactly and never mention them.\n" +
-    tutorStyle() + tutorNotesPrompt() +
+    tutorStyle() + tutorNotesPrompt() + tutorMemoryPrompt() +
     (past ? `\n\nYou are continuing a chat you already started (don't greet or introduce yourself again). The conversation so far:\n${past}` : "\nAfter your first greeting, don't greet or introduce yourself again.");
 }
 // 첫 인사: 매번 다르게. 처음 만나면 자기소개, 다시 오면 반가운 인사 + 시간대·요일·계절·일상 주제 질문 하나.
@@ -1281,10 +1298,13 @@ function tutorPickGreeting() {
   const q = tutorPick(pool.length ? pool : fresh([...context, ...general]).length ? fresh([...context, ...general]) : general);
   const timeOpen = time === "night" ? [] : TUTOR_OPENERS[time];
   const opener = visits === 0 ? tutorPick(TUTOR_OPENERS.first) : tutorPick([...TUTOR_OPENERS.back, ...timeOpen]);
+  const mem = visits === 0 ? null : tutorMemoryQuestion();   // 지난번에 들은 얘기를 이어서 묻는다 ("부산 여행은 어땠어요?")
+  if (mem) return { text: opener + " " + mem.q, q: mem.q, mem };
   return { text: opener.replace("{name}", tutorName()) + " " + q, q };
 }
 /** 고른 첫 인사를 실제로 썼을 때만 기록한다 (시작 화면에서 미리 골랐다가 안 쓰면 '처음 만남'이 그대로 남게) */
-function tutorCommitGreeting(q) {
+function tutorCommitGreeting(q, mem) {
+  if (mem) tutorMemoryAsked(mem);
   const vk = "tutorVisits:" + tutorCharId();
   try {
     const recent = JSON.parse(localStorage.getItem("tutorRecentQs") || "[]");
@@ -1377,17 +1397,21 @@ function parseTutorCorrection(original, out) {
 function tutorNeedsCheck(text) { return tutorNorm(text).split(" ").filter(Boolean).length >= 2; }
 // ---------- 대화 ----------
 /** 첫 인사: 튜터가 정해 둔 인사를 그대로 말하게 한다 (시간대·요일·계절·주제에 맞춰 매번 다르게 고른 것) */
-const TUTOR_KICKOFF = g => `(Note: Start our chat now. Say exactly this, warmly and naturally, then stop and wait for my answer: "${g}")`;
+const TUTOR_KICKOFF = g => `(Note: Start our chat now, like you just picked up a friend's call. Say this, warmly and naturally (you may loosen the wording a little, but keep it this short and keep the question), then stop and wait for my answer: "${g}")`;
+const TUTOR_HELP_NOTE = "(Note: The student has gone quiet, probably looking for words. Help in one or two short sentences, warmly and without making it a big deal: ask your question again in an easier way, offer two choices, or give a short example answer they can copy. Then wait.)";
+const TUTOR_MISSED_NOTE = "(Note: The student just said something, but the sound didn't come through clearly. In a few natural words, tell them you missed it and ask them to say it again.)";
 const TUTOR_BACK_NOTE = "(Note: I'm back after a short break. Say a very short welcome back (like \"Welcome back!\" or \"So, where were we?\"), then ask your last question again in a few words.)";
 function startTutorSession() {
   if (!tutorReady()) return;
   stopTutorActivity();
   tutorLiveClose(true);
+  tutorRemember(true);                // 앞 대화에서 들은 얘기를 정리해 두고
   tutorSessionStartedAt = Date.now();
   tutorConvId++;
+  tutorMemSeen = 0; tutorHelped = tutorMissed = false; tutorSwaps = 0;
   const ng = tutorPickGreeting();     // 시간대·요일·계절·주제에 맞춰 매번 다른 첫 질문
   tutorGreeting = ng.text;
-  tutorCommitGreeting(ng.q);
+  tutorCommitGreeting(ng.q, ng.mem);
   tutorMessages = tutorStartMessages();
   tutorLearnerLines = [];
   tutorLearnerItems = [];
@@ -1411,10 +1435,13 @@ function startTutorSession() {
 function sendTutorText(text) {
   text = (text || "").trim();
   if (!text || !tutorReady()) return false;
-  if (!tutorLive || !tutorLive.ready) {                // 연결이 끊겼으면 다시 연결한 뒤 보낸다
-    const inp = tutorEl("tutor-input"); if (inp && !inp.value.trim()) { inp.value = text; tutorActUpdate(); }
+  if (!tutorLive || !tutorLive.ready) {                // 연결이 끊겼으면 다시 연결한 뒤 저절로 보낸다
+    tutorPausedAt = 0;
+    if (typeof NeuralTTS !== "undefined") NeuralTTS.unlockAudio();
+    tutorRecordLearner(text, addTutorBubble("me", text));
+    tutorLiveRetry = { text: tutorLiveRetry && tutorLiveRetry.typed ? tutorLiveRetry.text + " " + text : text, kind: "chat", typed: true };
     tutorLiveResume("quiet");
-    return false;
+    return true;
   }
   if (tutorTurn || tutorSpeaking) tutorCutTutor();     // 튜터가 말하는 중이면 끊고 보낸다
   tutorSetListening(false);
@@ -1431,6 +1458,8 @@ function sendTutorText(text) {
 function tutorRecordLearner(text, myBubble, beforeMsg, before) {
   const token = tutorSessionToken;
   tutorLearnerLines.push(text);
+  tutorHelped = tutorMissed = false;
+  setTimeout(() => tutorRemember(false), 2000);          // 몇 마디 나눌 때마다 내 얘기를 기억해 둔다 (뒤에서 조용히)
   if (before === undefined) before = tutorSaidLines[tutorSaidLines.length - 1];
   const item = { text, bubble: myBubble, fix: undefined, why: "", check: null, before };
   tutorLearnerItems.push(item);
@@ -1541,7 +1570,7 @@ function addTranslateButton(bubble, text) {
   btn.innerHTML = `${tutorIcon("trans")}해석`;
   btn.onclick = async e => {
     e.stopPropagation();
-    tutorArmQuiet();                                     // 해석을 읽는 동안 튜터가 끼어들지 않게 (조용할 때 다시 묻기를 처음부터 잰다)
+    tutorArmQuiet(); tutorArmHelp(8000);                 // 해석을 읽는 동안 튜터가 끼어들지 않게 (조용할 때 다시 묻기를 처음부터 잰다)
     let box = bubble.querySelector(".tutor-trans");
     if (box && !box.dataset.err) { box.classList.toggle("hidden"); return; }
     if (box) box.remove();   // 못 했던 해석은 다시 해 본다
@@ -1838,6 +1867,129 @@ function renderTutorNotes() {
   });
 }
 
+// 🧠 기억: 대화에서 들은 내 얘기(가족·취미·계획)를 이 기기에만 적어 두고, 다음에 만나면 친구처럼 이어서 묻는다.
+// 대화가 끝나거나 몇 마디 나눌 때마다 뒤에서 조용히 정리한다. 설정에서 보고 지우거나 끌 수 있다
+const TUTOR_MEM_KEY = "tutorMemory", TUTOR_MEM_MAX = 24, TUTOR_DAY = 86400000;
+let tutorMemSeen = 0, tutorMemJob = Promise.resolve(), tutorMemEpoch = 0;   // 이번 대화에서 정리한 내 말 수 · 정리는 차례로 하나씩 · (지우거나 끄면 늘어난다: 정리 중이던 것은 버린다)
+const tutorMemOn = () => { try { return localStorage.getItem("tutorMemoryOff") !== "1"; } catch (e) { return false; } };
+function tutorMem() {
+  try { const j = JSON.parse(localStorage.getItem(TUTOR_MEM_KEY) || "{}"); return { items: Array.isArray(j.items) ? j.items.filter(x => x && x.en) : [], last: j.last && j.last.topic ? j.last : null }; }
+  catch (e) { return { items: [], last: null }; }
+}
+function tutorMemSave(m) { try { localStorage.setItem(TUTOR_MEM_KEY, JSON.stringify({ items: m.items.slice(0, TUTOR_MEM_MAX), last: m.last || null })); } catch (e) {} }
+const tutorDay = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const TUTOR_MEM_SCHEMA = { type: "OBJECT", properties: {
+  add: { type: "ARRAY", items: { type: "OBJECT", properties: { kind: { type: "STRING", enum: ["about", "plan"] }, en: { type: "STRING" }, ko: { type: "STRING" }, ask: { type: "STRING" }, before: { type: "STRING" }, due: { type: "STRING" } }, required: ["kind", "en", "ko", "ask"] } },
+  drop: { type: "ARRAY", items: { type: "INTEGER" } }, topic: { type: "STRING" }
+}, required: ["add", "topic"] };
+/** 이번 대화에서 새로 알게 된 내 얘기를 정리한다 (end: 대화가 끝날 때 — 아니면 여섯 마디마다). 안 되면 다음에 다시 */
+function tutorRemember(end) {
+  const n = tutorLearnerLines.length, fresh = n - tutorMemSeen;
+  if (!tutorMemOn() || !tutorReady() || fresh < (end ? 2 : 6)) return;
+  const job = { prev: tutorMemSeen, epoch: tutorMemEpoch, conv: tutorConvId, char: tutorCharId(), talk: tutorTranscript(Math.min(40, fresh * 2 + 8)) };   // (곧 지워질 대화라 지금 떠 둔다)
+  tutorMemSeen = n;
+  tutorMemJob = tutorMemJob.then(() => tutorMemRun(job));
+}
+async function tutorMemRun({ prev, epoch, conv, char, talk }) {
+  const old = tutorMem().items, d = new Date();
+  if (epoch !== tutorMemEpoch) return;
+  try {
+    const j = await geminiJSON([
+      { role: "system", content: "You keep short private notes that help an English tutor remember a Korean student between chats, the way a friend would.\n" +
+        "From the conversation, pick only NEW things the STUDENT said about themselves that a friend would remember and ask about later: what they like to be called, work or study, family, friends and pets, hobbies, tastes, places, goals, and plans or events. Ignore what the teacher says about the teacher's own life. Usually 0 to 3 notes; an empty list is fine. Don't guess.\n" +
+        "Never note sensitive things: health problems, religion, politics, money details, passwords, ID numbers, addresses or phone numbers, or private things about other people.\n" +
+        "add: kind \"plan\" for something upcoming or unfinished (a trip, a test, a party), otherwise \"about\". en: one short English sentence starting with \"The student\". ko: the same in short, natural Korean (under 30 characters, no subject). " +
+        "ask: one short, friendly question (very easy English, under 12 words) to open the next chat with; for a plan, ask how it went, as if it is already over. before: only for a plan, the question to ask if it hasn't happened yet. due: only for a plan with a known date, the last day of it as YYYY-MM-DD.\n" +
+        "drop: numbers of old notes that the student's new words show to be wrong, finished or replaced.\n" +
+        "topic: what they mainly talked about, in a few English words." },
+      { role: "user", content: `Today is ${d.toLocaleDateString("en-US", { weekday: "long" })}, ${tutorDay(d)}.\n\nOld notes:\n${old.map((x, i) => `${i + 1}. ${x.en}`).join("\n") || "(none)"}\n\nConversation:\n${talk}` }
+    ], { temperature: 0.2, maxTokens: 600, schema: TUTOR_MEM_SCHEMA, chain: "aux" });
+    if (!j) throw new Error("기억 정리 답이 깨졌어요");
+    if (epoch !== tutorMemEpoch || !tutorMemOn()) return;   // 그사이 지우거나 껐다
+    const m = tutorMem(), drop = new Set((j.drop || []).map(i => old[i - 1]).filter(Boolean).map(x => x.id));
+    m.items = m.items.filter(x => !drop.has(x.id));
+    const q = x => { x = String(x || "").trim(); return /\?$/.test(x) && x.length <= 110 && !/[가-힣]/.test(x) ? x : ""; };
+    (j.add || []).slice(0, 5).forEach((x, i) => {
+      const en = String((x && x.en) || "").trim();
+      if (!en || en.length > 160) return;
+      m.items = m.items.filter(o => tutorSimilarity(o.en, en) < 0.8);   // 거의 같은 기억은 새것으로
+      m.items.unshift({ id: Date.now() + i, kind: x.kind === "plan" ? "plan" : "about", en, ko: String(x.ko || "").trim().slice(0, 60), ask: q(x.ask), before: q(x.before), due: /^\d{4}-\d\d-\d\d$/.test(x.due || "") ? x.due : "", at: Date.now(), asked: 0 });
+    });
+    if (j.topic) m.last = { topic: String(j.topic).slice(0, 100), at: Date.now(), char };
+    tutorMemSave(m);
+    renderTutorMemory();
+  } catch (e) {
+    console.warn("기억 정리 실패", e && e.message);
+    if (conv === tutorConvId) tutorMemSeen = Math.min(tutorMemSeen, prev);
+  }
+}
+const tutorAgo = at => { const n = Math.round((new Date(tutorDay()) - new Date(tutorDay(new Date(at)))) / TUTOR_DAY); return n <= 0 ? "earlier today" : n === 1 ? "yesterday" : n < 14 ? `${n} days ago` : n < 60 ? `${Math.round(n / 7)} weeks ago` : "a while ago"; };
+/** 튜터에게 주는 안내: 전에 들은 얘기 (필요할 때만 자연스럽게 꺼내게) */
+function tutorMemoryPrompt() {
+  if (!tutorMemOn()) return "";
+  const m = tutorMem(), today = tutorDay();
+  const lines = m.items.filter(x => !(x.due && x.asked && x.due < today)).slice(0, 14)
+    .map(x => `- ${x.en} (told you ${tutorAgo(x.at)}${x.due ? `; ${x.due < today ? "this should be over by now" : "planned for " + x.due}` : ""})`);
+  if (!lines.length && !m.last) return "";
+  return "\nThings you remember about the student from earlier chats. Use them the way a friend would: bring one up only when it fits, don't list them, and if the student says something has changed, go with that.\n" +
+    (m.last ? `- Last time (${tutorAgo(m.last.at)}) you two talked about: ${m.last.topic}\n` : "") + lines.join("\n");
+}
+/** 첫 인사에 쓸 질문: 지난번에 들은 계획·얘기 (같은 걸 두 번 묻지 않는다). 없으면 null */
+function tutorMemoryQuestion() {
+  if (!tutorMemOn()) return null;
+  const today = tutorDay(), h = new Date().getHours(), plans = [], abouts = [];
+  for (const x of tutorMem().items) {
+    const old = Date.now() - x.at > 18 * 3600000 || tutorDay(new Date(x.at)) !== today;   // 방금 들은 얘기를 곧바로 다시 묻지 않게
+    const over = x.due && (x.due < today || (x.due === today && h >= 19));
+    if (x.kind === "plan" && x.due) {
+      if (over) { if (x.ask && !x.asked && Date.now() - new Date(x.due) < 21 * TUTOR_DAY) plans.push({ id: x.id, q: x.ask, field: "asked" }); }
+      else if (x.before && !x.askedBefore && old) plans.push({ id: x.id, q: x.before, field: "askedBefore" });
+    } else if (x.ask && !x.asked && old) (x.kind === "plan" && Date.now() - x.at > 2 * TUTOR_DAY ? plans : x.kind === "plan" ? [] : abouts).push({ id: x.id, q: x.ask, field: "asked" });
+  }
+  if (plans.length && Math.random() < 0.9) return plans[0];
+  return abouts.length && Math.random() < 0.5 ? tutorPick(abouts) : null;
+}
+function tutorMemoryAsked(q) { const m = tutorMem(), x = m.items.find(o => o.id === q.id); if (x) { x[q.field] = 1; tutorMemSave(m); } }
+/** 설정 판: 기억하는 것 보기·지우기 */
+function renderTutorMemory() {
+  const box = tutorEl("tutor-mem-list"); if (!box) return;
+  const on = tutorMemOn(), list = on ? tutorMem().items : [];
+  box.innerHTML = ""; box.classList.toggle("hidden", !on);
+  if (!on) return;
+  if (!list.length) { const d = document.createElement("div"); d.className = "tutor-mem-empty"; d.textContent = `아직 기억하는 게 없어요. 대화하면서 들려준 얘기가 여기에 쌓여요.`; box.appendChild(d); return; }
+  const hd = document.createElement("div"); hd.className = "tutor-mem-head";
+  hd.innerHTML = `<b></b><button class="tutor-mem-clear">모두 지우기</button>`;
+  hd.querySelector("b").textContent = `${tutorName()}가 기억하는 것 ${list.length}개`;
+  hd.querySelector("button").onclick = async () => {
+    if (!(await tutorConfirm("튜터가 기억하는 내 얘기를 모두 지울까요?", "모두 지우기"))) return;
+    tutorMemEpoch++; tutorMemSave({ items: [], last: null }); tutorMemSeen = tutorLearnerLines.length; tutorMemChanged();
+  };
+  box.appendChild(hd);
+  list.forEach(x => {
+    const row = document.createElement("div"); row.className = "tutor-mem-row";
+    row.innerHTML = `<span></span><button class="tutor-note-del">✕</button>`;
+    row.querySelector("span").textContent = x.ko || x.en;
+    const del = row.querySelector("button"); del.setAttribute("aria-label", "이 기억 지우기");
+    del.onclick = () => { const m = tutorMem(); m.items = m.items.filter(o => o.id !== x.id); tutorMemSave(m); tutorMemChanged(); };
+    box.appendChild(row);
+  });
+}
+/** 기억을 지우거나 껐으면: 하던 대화도 새 안내로 이어 가게 한다 */
+function tutorMemChanged() { renderTutorMemory(); if (tutorLive || tutorLiveHandle) tutorLiveStale = true; }
+function changeTutorMemory(on) {
+  try { if (on) localStorage.removeItem("tutorMemoryOff"); else localStorage.setItem("tutorMemoryOff", "1"); } catch (e) {}
+  tutorMemEpoch++;
+  renderTutorToggles(); tutorMemChanged();
+}
+/** 켜기·끄기 줄 (말로 끼어들기·나를 기억하기) */
+function renderTutorToggles() {
+  [["tutor-barge-set", tutorBargePref(), "changeTutorBarge"], ["tutor-mem-set", tutorMemOn(), "changeTutorMemory"]].forEach(([id, on, fn]) => {
+    const box = tutorEl(id);
+    if (box) box.innerHTML = [[true, "켜기"], [false, "끄기"]].map(([v, l]) =>
+      `<button class="tutor-level-btn${v === on ? " active" : ""}" aria-pressed="${v === on}" onclick="${fn}(${v})">${l}</button>`).join("");
+  });
+}
+
 // ---------- 튜터 목소리 (Gemini Live 목소리) ----------
 // 튜터 성별에 맞는 목소리만 고를 수 있다 (g: f 여성 / m 남성). 튜터마다 고른 목소리를 따로 기억한다
 const TUTOR_VOICES = {
@@ -1996,9 +2148,36 @@ function tutorCheckMicPermission() {
     }).catch(() => {});
   } catch (e) {}
 }
-// 말 끝 기다리기: 내 말이 멈춘 뒤 이만큼 조용하면 다 말한 것으로 보고 튜터가 대답한다 (구글이 말소리를 듣고 판단한다 — 생각하느라 멈춘 건 기다려 준다)
-const TUTOR_END_WAIT = { short: { label: "짧게", ms: 900 }, normal: { label: "보통", ms: 1500 }, long: { label: "길게", ms: 2400 } };
+// 말 끝 기다리기: 사람처럼, 받아쓴 말을 보고 얼마나 기다릴지 정한다 (멈춘 시간, ms)
+//  done 문장이 끝난 것 같으면 (빨리 대답) · mid 잘 모르겠으면 · cap 덜 끝난 것 같으면 ("I want to…", "because…" — 생각할 시간을 준다. 구글 쪽 판단도 이 시간)
+const TUTOR_END_WAIT = { short: { label: "짧게", done: 600, mid: 950, cap: 1900 }, normal: { label: "보통", done: 1000, mid: 1550, cap: 2700 }, long: { label: "길게", done: 1800, mid: 2500, cap: 3900 } };
 function tutorEndWaitId() { let v = null; try { v = localStorage.getItem("tutorEndWait"); } catch (e) {} return TUTOR_END_WAIT[v] ? v : "short"; }   // 기본은 짧게 (빨리 대답하게)
+/** 지금 쓸 기다리는 시간 (초급은 말하다 자주 멈추니 조금 더) */
+function tutorEndWait() {
+  const w = TUTOR_END_WAIT[tutorEndWaitId()], more = tutorLevelId() === "beginner" ? 150 : 0;
+  return { done: w.done + more, mid: w.mid + more, cap: w.cap };
+}
+// 이 말로 끝났으면 아직 할 말이 남은 것: 관사·전치사·접속사·주어·조동사·머뭇거리는 소리
+const TUTOR_HANG_WORDS = new Set(("a an the my your his our their every to of in on at for with from about into by between during like than as and or but because if when while " +
+  "although though since until unless which who where what how i we they he she am is are was were be been will would can could should must may might have has had do does did don't doesn't didn't can't won't " +
+  "i'm it's he's she's we're they're you're that's there's i've i'll i'd let's want need very also just um umm uh uhh hmm er erm ah eh mm").split(" "));
+const TUTOR_MAYBE_WORDS = new Set("this that these those some any her so more most why really maybe actually".split(" "));   // 끝일 수도 있는 말 ("I think so." / "so…")
+const TUTOR_SHORT_ANSWER = /\b(yes|yeah|yep|no|nope|not really|sure|of course|me too|so|neither)\b[, ]*(i|we|he|she|they|it|you)\s+(do|does|did|am|is|are|was|were|have|has|can|could|will|would|should|don't|doesn't|didn't|can't|won't|haven't|hasn't|wasn't|weren't|isn't|aren't)( not)?$/;
+/** 받아쓴 내 말이 끝난 문장 같은지: done 끝난 것 같다 · mid 모르겠다 · hang 아직 말하는 중인 것 같다 */
+function tutorUttState(text) {
+  const raw = (text || "").trim(), t = raw.toLowerCase().replace(/[’]/g, "'").replace(/[^a-z0-9' ]+/g, " ").replace(/\s+/g, " ").trim();
+  if (/[가-힣][^a-zA-Z]*$/.test(raw)) return /(요|다|까|죠|네|어|야|지|해)[.?!]*$/.test(raw) ? "done" : "mid";   // 한국어로 말할 때
+  if (!t) return "mid";
+  if (/\b(let me (think|see)|wait|hold on|hang on|one (second|moment|sec)|just a (second|moment|sec)|give me a (second|moment|sec|minute)|how (do|can|should) i say( it| this| that)?)$/.test(t) && !/\?$/.test(raw)) return "hang";   // "let me think…"
+  if (/(\.\.\.|…|-|,)$/.test(raw)) return "hang";
+  const w = t.split(" "), last = w[w.length - 1];
+  if (TUTOR_SHORT_ANSWER.test(t)) return "done";                      // "Yes, I do."
+  if (/\?$/.test(raw) && w.length >= 3) return "done";                // 물어봤다 ("Where are you from?")
+  if (/^(what|where|who|which|how|when|why)\b/.test(t) && w.length >= 4 && /^(from|to|for|about|with|at|in|on|of|like|you|is|are|it|that|this|do|does)$/.test(last)) return "done";
+  if (TUTOR_HANG_WORDS.has(last)) return "hang";
+  if (w.length <= 2 || TUTOR_MAYBE_WORDS.has(last)) return "mid";                                     // "Yes." 뒤에 말을 이어 갈 때가 많다
+  return "done";
+}
 /** 아무 말이 없으면 이만큼 뒤 마이크를 쉰다 (데이터·배터리를 아끼게 — 튜터를 누르면 다시 듣는다). 따라 말하기는 짧게 */
 const tutorQuietMs = () => tutorPractice ? 15000 : tutorSendManual() ? 120000 : 30000;
 /** 듣는 중에 말소리가 들어오면 듣기 막대가 살짝 반응한다 (내 말을 듣고 있다는 느낌) */
@@ -2009,7 +2188,7 @@ function tutorHearPulse() {
   if (now - tutorHearAt > 1500) tutorHearSince = now;   // 새로 말하기 시작
   tutorHearAt = now;
   const room = tutorEl("tutor-chat-area"); if (!room || room.dataset.mode !== "listening") return;
-  if (now - tutorHearSince > 1200 && typeof TutorAvatar !== "undefined") TutorAvatar.act("listen");   // 1초 넘게 말하면 끄덕이며 듣는다
+  if (now - tutorHearSince > 4500 && typeof TutorAvatar !== "undefined") TutorAvatar.act("listen");   // 쉬지 않고 길게 말하면 끄덕이며 듣는다 (보통은 말 사이에: tutorMicFrame)
   room.dataset.hearing = "1"; clearTimeout(tutorHearTimer);
   tutorHearTimer = setTimeout(() => { delete room.dataset.hearing; }, 450);
 }
@@ -2047,10 +2226,32 @@ function changeTutorEndWait(id) {
 // ---------- 실시간 대화 (Gemini Live) ----------
 // 마이크 소리를 0.1초씩 바로 보내면 구글이 내 말이 끝난 때를 알아채고(VAD) 곧바로 튜터 목소리(24kHz)를 보내온다.
 // 내가 한 말·튜터가 한 말은 글로도 함께 온다 (말풍선·교정·힌트·피드백에 쓴다).
-// 튜터가 말하는 동안에는 내 소리를 보내지 않는다 (스피커 소리를 내 말로 듣고 튜터가 스스로 끊기지 않게). 끊고 싶으면 튜터를 누른다
+// 튜터가 말하는 동안에는 내 소리를 보내지 않는다 (스피커 소리를 내 말로 듣고 튜터가 스스로 끊기지 않게).
+// 대신 그동안에도 마이크를 들어 보고 내가 말을 시작하면 튜터를 멈춘다 (말로 끼어들기: tutorBargeCheck). 튜터를 눌러도 끊긴다
 const TUTOR_LIVE_URL = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
-// 실시간 모델: 앞 모델이 없거나 막히면 다음 모델로 (된 모델은 기억해 두고 다음에 먼저 쓴다)
-const TUTOR_LIVE_MODELS = ["gemini-3.8-live", "gemini-3.1-flash-live-preview", "gemini-2.5-flash-native-audio-preview-12-2025"];
+// 실시간 모델: 앞 모델이 없거나 막히면 다음 모델로 (된 모델은 하루 동안 기억해 두고 먼저 쓴다. 하루가 지나면 가장 좋은 첫 모델부터 다시)
+const TUTOR_LIVE_MODELS = ["gemini-4-live", "gemini-live-1", "gemini-3.8-live", "gemini-3.1-flash-live-preview", "gemini-2.5-flash-native-audio-preview-12-2025"];
+const tutorLiveNew = m => /^gemini-(4-live|live-1)$/.test(m);   // 새 세대 모델 (온도 설정은 보내지 않고, 받아쓰기 언어 힌트를 쓴다)
+function tutorLiveModelGet() {
+  try {
+    const j = JSON.parse(localStorage.getItem("tutorLiveModelV2") || "null");
+    if (j && TUTOR_LIVE_MODELS.includes(j.m) && Date.now() - j.at < 86400000) return j.m;
+  } catch (e) {}
+  return TUTOR_LIVE_MODELS[0];
+}
+function tutorLiveModelSet(m) {
+  try {
+    const j = JSON.parse(localStorage.getItem("tutorLiveModelV2") || "null");
+    if (!j || j.m !== m || Date.now() - j.at > 86400000) localStorage.setItem("tutorLiveModelV2", JSON.stringify({ m, at: Date.now() }));
+    localStorage.removeItem("tutorLiveModel");
+  } catch (e) {}
+}
+/** 이 모델로 실제로 대답을 받아 본 적이 있는지 (연결만 되고 대답이 없는 모델이면 다음 모델로 넘어가려고) */
+const tutorLiveProven = {
+  has: m => { try { return localStorage.getItem("tutorLiveOk:" + m) === "1"; } catch (e) { return true; } },
+  add: m => { try { if (localStorage.getItem("tutorLiveOk:" + m) !== "1") localStorage.setItem("tutorLiveOk:" + m, "1"); } catch (e) {} }
+};
+const tutorLivePlain = new Set();   // 받아쓰기 언어 힌트를 받지 않는 모델 (이번에 앱을 켠 동안 기억)
 const TUTOR_LIVE_IN = "audio/pcm;rate=16000", TUTOR_LIVE_OUT_RATE = 24000;
 const TUTOR_HANDLE_MS = 110 * 60000;   // 이어 가기 표는 2시간 동안 쓸 수 있다 (조금 넉넉히 빼고)
 let tutorLive = null;            // 지금 연결 { ws, model, gen, ready, closing, manual, activity, sentAudio, renewTimer, lastServerAt }
@@ -2074,6 +2275,19 @@ let tutorUttVoiceMs = 0;         // 이번에 듣는 동안 들린 말소리 길
 let tutorNoise = 0;              // 주변 소리 크기 (말소리를 가려내는 기준)
 let tutorMicIn = null;           // 마이크 { stream, ctx, src, node, ready, closed }
 let tutorMicBuf = null, tutorMicBufN = 0;   // 보내기 전에 모으는 16kHz 소리 (0.1초씩)
+let tutorMicClock = 0;           // 마이크가 들은 시간 (ms) — 화면이 잠깐 버벅여 소리 조각이 몰려 와도 조용했던 시간을 잘못 재지 않게 이 시계로 잰다
+let tutorSoftAt = 0, tutorLoudAt = 0;   // 마지막으로 작은 말소리까지 들린 때 · 또렷한 말소리가 들린 때 (마이크 시계)
+let tutorUttLevel = 0, tutorMyLevel = 0;   // 이번 내 말소리의 크기 · 평소 내 말소리의 크기 (멀리서 나는 다른 소리를 내 말로 보지 않게)
+let tutorRing = [];              // 듣지 않는 동안의 마지막 1초 { f, ms, at, loud } (막 말하기 시작한 첫소리를 놓치지 않게)
+let tutorRingSpk = -1e9;         // 튜터 소리가 마지막으로 나던 때 (마이크 시계) — 그 뒤의 소리만 내 말로 본다
+let tutorOverlapAt = 0;          // 튜터 말과 겹쳐 내가 말하기 시작한 때 (마이크 시계, 없으면 0)
+let tutorAwait = null;           // 내 말을 보내고 대답을 기다리는 중 { voice } (그사이 내가 말을 이어 가면 다시 듣는다)
+let tutorResumedAt = 0, tutorKeeps = 0;   // 보낸 뒤 내가 말을 이어 가 다시 듣기 시작한 때 · 이번 말에서 그런 횟수 (시끄러운 곳에서 되풀이되지 않게)
+let tutorNodAt = 0;              // 말 사이 쉴 때 끄덕인 때 (마이크 시계)
+let tutorHelpTimer = null, tutorHelped = false;   // 한참 말이 없으면 튜터가 도와준다 (내가 한 번 말할 때마다 한 번만)
+let tutorMissed = false;         // 방금 "잘 못 들었어요" 하고 물었는지 (연달아 되묻지 않게)
+let tutorFlushTimer = null;
+let tutorSwaps = 0;              // 대답 없는 모델을 다음 모델로 바꾼 횟수 (이번 대화)
 let tutorPreRoll = [];           // 직접 보내기: 말이 시작되기 직전 0.4초 (말이 들리면 '말 시작' 알림과 함께 보내서 첫소리가 잘리지 않게)
 const tutorAudioKept = [];       // 다시 듣기용 목소리를 둔 말풍선 (최근 12개만)
 /** 튜터가 답을 만드는 중인지 (힌트는 기다리게 하고, 끝나면 다시 그린다) */
@@ -2090,15 +2304,18 @@ function tutorLiveConnect(opts = {}) {
   tutorLiveStale = false;
   const p = (async () => {
     if (!tutorGetKey()) throw new GeminiError("Gemini 키가 연결되어 있지 않아요", 0, "NO_KEY");
-    let start = 0;
-    try { start = Math.max(0, TUTOR_LIVE_MODELS.indexOf(localStorage.getItem("tutorLiveModel"))); } catch (e) {}
+    const start = Math.max(0, TUTOR_LIVE_MODELS.indexOf(tutorLiveModelGet()));
     let best = null, keyOk = null;
     for (let k = 0; k < TUTOR_LIVE_MODELS.length; k++) {
       if (gen !== tutorLiveGen) throw new DOMException("취소됨", "AbortError");
       const model = TUTOR_LIVE_MODELS[(start + k) % TUTOR_LIVE_MODELS.length];
       try {
-        const conn = await tutorLiveOpen(model, tutorLiveSetup(model, handle, history), gen);
-        try { localStorage.setItem("tutorLiveModel", model); } catch (e) {}
+        const conn = await tutorLiveOpen(model, tutorLiveSetup(model, handle, history), gen).catch(e => {
+          if (!tutorLiveNew(model) || tutorLivePlain.has(model) || !e || e.status !== 400 || geminiKeyProblem(e) || geminiSetupKind(e)) throw e;
+          tutorLivePlain.add(model);                     // 언어 힌트를 받지 않는 모델이면 빼고 한 번 더
+          return tutorLiveOpen(model, tutorLiveSetup(model, handle, history), gen);
+        });
+        tutorLiveModelSet(model);
         renderTutorCredit();
         return conn;
       } catch (e) {
@@ -2178,16 +2395,17 @@ function tutorLiveOpen(model, setup, gen) {
 }
 /** 처음 보내는 설정: 모델·목소리·안내·말 끝 알아채기·받아쓰기·긴 대화(창 밀기)·이어 가기 */
 function tutorLiveSetup(model, handle, history) {
-  const manual = tutorSendManual(), ew = TUTOR_END_WAIT[tutorEndWaitId()];
-  const gc = { responseModalities: ["AUDIO"], temperature: 0.8, speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: tutorVoiceId() } } } };
+  const manual = tutorSendManual(), newer = tutorLiveNew(model);
+  const gc = { responseModalities: ["AUDIO"], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: tutorVoiceId() } } } };
+  if (!newer) gc.temperature = 0.8;
   if (/^gemini-2\.5/.test(model)) gc.thinkingConfig = { thinkingBudget: 0 };   // 2.5 실시간 모델은 기본으로 생각부터 해서 대답이 늦다: 짧은 대화라 끈다
   return { setup: {
     model: "models/" + model,
     generationConfig: gc,
     systemInstruction: { parts: [{ text: tutorSystemPrompt(history) }] },
     realtimeInputConfig: { automaticActivityDetection: manual ? { disabled: true }    // 직접 보내기: 말 시작·끝을 앱이 알린다 (➤를 누를 때까지 기다린다)
-      : { disabled: false, endOfSpeechSensitivity: "END_SENSITIVITY_LOW", silenceDurationMs: ew.ms } },   // 말하다 잠깐 멈춘 건 끝으로 보지 않게
-    inputAudioTranscription: {}, outputAudioTranscription: {},
+      : { disabled: false, endOfSpeechSensitivity: "END_SENSITIVITY_LOW", silenceDurationMs: tutorEndWait().cap } },   // 말하다 잠깐 멈춘 건 끝으로 보지 않게 (문장이 끝난 것 같으면 앱이 먼저 알린다: tutorEndCheck)
+    inputAudioTranscription: newer && !tutorLivePlain.has(model) ? { languageCodes: ["en-US", "ko-KR"] } : {}, outputAudioTranscription: {},   // 한국인 발음의 영어를 엉뚱한 언어로 받아쓰지 않게
     contextWindowCompression: { slidingWindow: {} },      // 대화가 길어져도 끊기지 않게 (오래된 말부터 줄인다)
     sessionResumption: handle ? { handle } : {}
   } };
@@ -2250,11 +2468,11 @@ function tutorLiveSendEx(ex) {
       if (gen !== tutorLiveGen || !tutorExpect.includes(ex)) return;
       // 서버가 그사이 다른 말을 보내오는 중이면 (끊은 말을 마저 만드는 중) 조금 더 기다린다
       if (c.lastServerAt > ex.sentAt && Date.now() - c.lastServerAt < 3000 && ex.waits++ < 4) { watch(2500); return; }
-      // 2.5 모델: 글 입력을 대화 기록 방식으로 한 번 더 (3.x 실시간 모델은 이 방식을 처음 기록에만 받아서 보내지 않는다)
-      if (!ex.tries++ && /^gemini-2\.5/.test(c.model)) {
+      // 2.5·새 세대 모델: 글 입력을 대화 기록 방식으로 한 번 더 (3.x 실시간 모델은 이 방식을 처음 기록에만 받아서 보내지 않는다)
+      if (!ex.tries++ && (/^gemini-2\.5/.test(c.model) || tutorLiveNew(c.model))) {
         ex.sentAt = Date.now();
         tutorLiveSend({ clientContent: { turns: [{ role: "user", parts: [{ text: ex.text }] }], turnComplete: true } });
-        watch(8000);
+        watch(tutorLiveProven.has(c.model) ? 8000 : 5000);
         return;
       }
       tutorExpect = tutorExpect.filter(x => x !== ex);
@@ -2262,7 +2480,7 @@ function tutorLiveSendEx(ex) {
       tutorLiveNoAnswer(ex);
     }, ms);
   };
-  watch(7000);
+  watch(tutorLiveProven.has(c.model) ? 7000 : 5000);
 }
 /** 기다리던 다음 부탁을 보낸다 (보냈으면 true) */
 function tutorLiveNext() {
@@ -2278,6 +2496,7 @@ function tutorLiveNext() {
 function tutorLiveNoAnswer(ex) {
   if (ex.conv !== tutorConvId) return;
   if (ex.then) { const f = ex.then; ex.then = null; f(false); }
+  if (ex.kind === "greet" && tutorLiveSwapModel()) return;   // 연결만 되고 대답이 없는 모델이면 다음 모델로 바꿔 다시 인사한다
   if (tutorLiveNext()) return;
   if (ex.kind === "greet" || ex.typed) {
     tutorMicStop();
@@ -2287,6 +2506,21 @@ function tutorLiveNoAnswer(ex) {
   }
   setTutorStatus(tutorIdleMsg(), "");
   tutorAfterSpeak();
+}
+/** 대답을 한 번도 받아 본 적 없는 모델이 첫 인사에도 대답하지 않으면: 다음 모델로 다시 연결한다 (바꿨으면 true) */
+function tutorLiveSwapModel() {
+  const c = tutorLive, i = c ? TUTOR_LIVE_MODELS.indexOf(c.model) : -1;
+  if (i < 0 || i >= TUTOR_LIVE_MODELS.length - 1 || tutorLiveProven.has(c.model) || tutorSwaps >= 3) return false;
+  tutorSwaps++;
+  console.warn(`Gemini Live ${c.model}: 연결은 됐지만 대답이 없어 다음 모델로`);
+  tutorLiveModelSet(TUTOR_LIVE_MODELS[i + 1]);
+  tutorLiveHandle = "";
+  const conv = tutorConvId;
+  setTutorStatus("연결하는 중…", "thinking");
+  tutorLiveConnect({ history: tutorMessages.length > 1 }).then(() => {
+    if (conv === tutorConvId && tutorCallActive) tutorLiveSay(TUTOR_KICKOFF(tutorGreeting), { kind: "greet" });
+  }).catch(e => { if (conv === tutorConvId && !(e && e.name === "AbortError")) tutorLiveFailed(e); });
+  return true;
 }
 /** 대화 기록에 알림 말풍선 (버튼을 누르면 다시 시도). 앞의 알림은 치운다 */
 function tutorLiveErrBubble(line, why, label, retry) {
@@ -2322,6 +2556,7 @@ function tutorLiveOnMessage(m, conn) {
   for (const p of parts) if (p && p.inlineData && p.inlineData.data && /^audio/i.test(p.inlineData.mimeType || "audio/pcm")) tutorTutorAudio(p.inlineData.data);
   if (sc.outputTranscription && sc.outputTranscription.text) tutorTutorText(sc.outputTranscription.text);
   if (sc.generationComplete || sc.turnComplete) { const t = tutorTurn; if (t && !t.done) tutorTurnGenDone(t); }
+  if (sc.turnComplete && tutorLastTurn) tutorLastTurn.over = true;
   if (sc.turnComplete) { const t = tutorLastTurn; if (t && t.user && !t.user.recorded && t.conv === tutorConvId) tutorUserTurnDone(t.user, true); }   // 내 말 받아쓰기는 차례가 다 끝날 때까지 기다려 본다
 }
 
@@ -2358,7 +2593,7 @@ function tutorUserText(frag, interim) {
   if (interim) u.interim = frag;
   else {
     const a = tutorNorm(u.text), b = tutorNorm(frag);
-    u.text = a.length > 3 && b.startsWith(a) ? frag : u.text + frag;   // 누적으로 보내는 모델이면 바꿔 끼운다
+    u.text = a.length > 3 && b.length > a.length && b.startsWith(a) ? frag : u.text + frag;   // 누적으로 보내는 모델이면 바꿔 끼운다
     u.interim = "";
   }
   u.at = Date.now();
@@ -2422,19 +2657,23 @@ function tutorMsgInsert(m, beforeMsg) {
   if (i > 0) tutorMessages.splice(i, 0, m); else tutorMessages.push(m);
   return m;
 }
-/** 말을 보낸 뒤 답이 너무 늦으면 (잡음만 들렸거나 연결이 느리면) 다시 듣는다 */
+/** 말을 보낸 뒤 답이 너무 늦으면: 알아들은 말이 있으면 그 말에 대답해 달라고 하고, 못 알아들었으면 튜터가 되묻는다 (잡음이었으면 그냥 다시 듣는다) */
 function tutorWaitReply() {
   clearTimeout(tutorReplyTimer);
   const gen = tutorLiveGen;
   setTutorStatus("생각 중…", "thinking");
   tutorReplyTimer = setTimeout(() => {
     if (gen !== tutorLiveGen || tutorTurn || tutorExpect.length) return;
-    tutorSetBusy(false);
-    const u = tutorUserTurn;
+    tutorSetBusy(false); tutorAwait = null;
+    const u = tutorUserTurn, text = u ? tutorCleanHeard(u.text || u.interim) : "", voice = tutorUttVoiceMs, pr = tutorPractice;
     if (u) tutorUserTurnDone(u, true);
+    if (tutorCallActive && !tutorHold && !tutorTypingNow() && !pr) {
+      if (text) { tutorLiveSay(`(Note: You haven't answered yet. The student just said: "${text.replace(/"/g, "'")}". Reply to that now, naturally.)`, { kind: "chat" }); return; }
+      if (voice >= 700 && !tutorMissed) { tutorMissed = true; tutorLiveSay(TUTOR_MISSED_NOTE, { kind: "nudge" }); return; }
+    }
     setTutorStatus("잘 안 들렸어요 · 다시 말해 주세요", "");
     tutorAfterSpeak();
-  }, 9000);
+  }, 8000);
 }
 
 // ----- 튜터 차례 -----
@@ -2446,10 +2685,16 @@ function tutorTurnStart() {
   const u = tutorUserTurn, spoke = !!(u && tutorCleanHeard(u.text || u.interim));
   const ex = spoke && (!tutorExpect.length || u.startAt < tutorExpect[0].sentAt) ? null : (tutorExpect.shift() || null);
   if (ex) clearTimeout(ex.timer);
-  clearTimeout(tutorReplyTimer); clearTimeout(tutorQuietTimer);
+  clearTimeout(tutorReplyTimer);
+  // 내가 말을 이어 가는 중에 앞말에 대한 대답이 왔다: 그 대답은 버리고 계속 듣는다 (다 말하면 새로 대답한다)
+  const ghost = !ex && tutorListening && tutorResumedAt > 0 && Date.now() - tutorResumedAt < 5000 && tutorMicClock - tutorSoftAt < 500;
+  if (!ghost) clearTimeout(tutorQuietTimer);
   const t = { kind: ex ? ex.kind : "chat", ex, text: "", pcm: [], player: null, bubble: null, msg: null, user: null, conv: tutorConvId,
-    done: false, played: false, cut: tutorHold, held: tutorHold, userCut: false, pauseCut: false, settled: false };
+    done: false, played: false, cut: tutorHold || ghost, held: tutorHold, userCut: ghost, ghost, pauseCut: false, settled: false, over: false,
+    at0: 0, endAt: 0, subAt: 0, pos: 0, said: "" };     // at0·endAt: 소리가 시작하고 끝나는 때 · pos: 지금까지 말한 글자 수 (자막)
   tutorTurn = tutorLastTurn = t;
+  if (ghost) return t;
+  tutorAwait = null; tutorResumedAt = 0; tutorKeeps = 0;
   tutorSetBusy(true);
   tutorSetListening(false);                            // 튜터가 말하는 동안 내 소리는 보내지 않는다
   if (t.kind !== "say") { t.msg = { role: "assistant", content: "" }; tutorMessages.push(t.msg); t.bubble = addTutorBubble("tutor", "…"); }   // 대화 기록 자리를 먼저 잡아 둔다 (차례가 뒤섞이지 않게)
@@ -2473,16 +2718,47 @@ function tutorTutorAudio(b64) {
     t.player = NeuralTTS.playStream();
     tutorSpeaking = true;
     setTutorStatus("말하는 중…", "speaking");
-    t.player.done.then(() => { t.played = true; tutorTurnSettle(t); });
+    if (tutorBargeTipLeft()) setTutorStatus("말하는 중… 말로 끼어들어도 돼요", "speaking");
+    t.player.done.then(() => { t.played = true; tutorSubPaint(t); tutorTurnSettle(t); });
   }
-  t.player.push(tutorI16ToF32(pcm), TUTOR_LIVE_OUT_RATE);
+  const at = t.player.push(tutorI16ToF32(pcm), TUTOR_LIVE_OUT_RATE);
+  if (at != null) { if (!t.at0) t.at0 = at; t.endAt = at + pcm.length / TUTOR_LIVE_OUT_RATE; }
+  if (!t.subTimer) t.subTimer = setInterval(() => tutorSubStep(t), 90);
 }
 const tutorCleanSaid = s => (s || "").replace(/<[^>]*>|\[[^\]]*\]/g, " ").replace(/\s+/g, " ").replace(/\s+([,.!?])/g, "$1").trim();
 function tutorTutorText(frag) {
-  const t = tutorTurnNow();
+  const last = tutorLastTurn;
+  // 받아쓴 글은 소리와 따로 오기도 한다: 다 만들었다는 알림 뒤에 온 끝부분은 방금 그 말에 붙인다 (새 차례로 보지 않게)
+  const late = last && last.done && !last.over && last.conv === tutorConvId && (!tutorTurn || tutorTurn === last);
+  const t = late ? last : tutorTurnNow();
+  if (t.ghost) return;
   const a = tutorNorm(t.text), b = tutorNorm(frag);
-  t.text = a.length > 3 && b.startsWith(a) ? frag : t.text + frag;
-  if (t.bubble) t.bubble.querySelector(".tutor-text").textContent = tutorCleanSaid(t.text) || "…";
+  t.text = a.length > 3 && b.length > a.length && b.startsWith(a) ? frag : t.text + frag;
+  if (late) tutorTurnText(t);
+  tutorSubPaint(t);
+}
+// ----- 자막: 튜터가 말하는 데까지 진하게, 아직 말하지 않은 곳은 흐리게 (글은 소리보다 먼저 온다) -----
+function tutorSubStep(t) {
+  if (t.cut || t.played || !t.player) { clearInterval(t.subTimer); tutorSubPaint(t); return; }
+  const h = NeuralTTS.heardTime(), len = tutorCleanSaid(t.text).length;
+  if (!t.at0 || h < t.at0) return;
+  const dt = Math.max(0, Math.min(1, h - (t.subAt || t.at0))); t.subAt = h;
+  // 말 전체를 다 받았으면 남은 글자를 남은 시간에 고르게, 아직이면 보통 말하는 빠르기(1초에 14글자)로
+  t.pos = Math.min(len, t.pos + dt * (t.done ? Math.min(45, (len - t.pos) / Math.max(0.12, t.endAt - h)) : 14));
+  tutorSubPaint(t);
+}
+function tutorSubPaint(t) {
+  const el = t.bubble && t.bubble.querySelector(".tutor-text");
+  if (!el) return;
+  const text = tutorCleanSaid(t.text) || t.said;
+  if (!text) { el.textContent = t.done && t.pcm.length ? "🔊" : "…"; return; }
+  let n = text.length;
+  if (t.player && !(t.played && !t.cut) && !(t.cut && !t.userCut)) { n = Math.min(n, Math.round(t.pos)); n += text.slice(n).match(/^\S*/)[0].length; }   // 낱말 끝까지
+  const key = n + "|" + text;
+  if (t.subKey === key) return;
+  t.subKey = key;
+  el.textContent = text.slice(0, n);
+  if (n < text.length) { const y = document.createElement("span"); y.className = "tutor-yet"; y.textContent = text.slice(n); el.appendChild(y); }
 }
 /** 구글이 '튜터 말이 끊겼다'고 알려 왔다 (내 말이 이어졌다): 소리를 멈추고 내 말을 계속 듣는다 */
 function tutorTutorInterrupted() {
@@ -2503,23 +2779,38 @@ function tutorTurnGenDone(t) {
   if (t.player) t.player.end(); else t.played = true;
   const mine = t.conv === tutorConvId;
   if (t.user && mine && tutorCleanHeard(t.user.text || t.user.interim)) tutorUserTurnDone(t.user);   // (받아쓰기가 아직이면 차례가 다 끝날 때까지 기다린다)
+  if (t.pcm.length && tutorLive) tutorLiveProven.add(tutorLive.model);   // 실제로 말을 들려준 모델
+  if (t.kind !== "say" && mine && !t.ghost) tutorTurnText(t);
+  tutorTurnSettle(t);
+}
+/** 튜터가 한 말을 기록하고 말풍선을 마무리한다 (끝부분 글이 늦게 오면 다시 불러 고친다) */
+function tutorTurnText(t) {
+  const first = !t.said, before = t.said;
   let said = tutorCleanSaid(t.text);
   if (!said && t.kind === "greet") said = tutorGreeting;   // 받아쓰기가 없으면 부탁한 인사 그대로
-  if (t.kind !== "say" && mine) {
-    if (said) { tutorSaidLines.push(said); if (t.msg) t.msg.content = said; }
-    else if (t.msg) { const i = tutorMessages.indexOf(t.msg); if (i >= 0) tutorMessages.splice(i, 1); t.msg = null; if (t.user) t.user.beforeMsg = null; }
-    const b = t.bubble;
-    if (b && b.isConnected) {
-      if (said) {
-        b.querySelector(".tutor-text").textContent = said;
-        b.onclick = () => tutorSpeakTap(said, false, b);
-        addSlowButton(b, said);
-        addTranslateButton(b, said);
-      } else if (!t.pcm.length) b.remove();
-      else { b.querySelector(".tutor-text").textContent = "🔊"; b.onclick = () => tutorSpeakTap("", false, b); }   // 소리만 왔다 (누르면 다시 듣기)
-    }
-  }
-  tutorTurnSettle(t);
+  if (said === before && said) return;
+  t.said = said;
+  if (said) {
+    const i = first ? -1 : tutorSaidLines.lastIndexOf(before);
+    if (i >= 0) tutorSaidLines[i] = said; else tutorSaidLines.push(said);
+    if (!t.msg) tutorMessages.push(t.msg = { role: "assistant", content: "" });
+    t.msg.content = tutorHeardPart(t);
+  } else if (t.msg) { const i = tutorMessages.indexOf(t.msg); if (i >= 0) tutorMessages.splice(i, 1); t.msg = null; if (t.user) t.user.beforeMsg = null; }
+  const b = t.bubble;
+  if (!b || !b.isConnected) return;
+  if (!said && !t.pcm.length) { b.remove(); return; }
+  b.onclick = () => tutorSpeakTap(said, false, b);           // (글 없이 소리만 왔으면 🔊 — 누르면 다시 듣기)
+  tutorSubPaint(t);
+  if (!said) return;
+  b.querySelectorAll(":scope > .tutor-slow-btn, :scope > .tutor-trans").forEach(x => x.remove());
+  addSlowButton(b, said);
+  addTranslateButton(b, said);
+}
+/** 대화 기록에 남길 튜터 말: 내가 끼어들어 끊었으면 실제로 들은 데까지만 */
+function tutorHeardPart(t) {
+  if (!t.userCut || !t.player || t.played) return t.said;
+  const n = Math.min(t.said.length, Math.round(t.pos)), part = t.said.slice(0, n + t.said.slice(n).match(/^\S*/)[0].length);
+  return part.length < t.said.length ? part + " …" : t.said;
 }
 /** 튜터 차례를 끝낸다 (다 만들었고 소리도 끝났거나 끊었을 때): 다시 듣기용 목소리를 두고, 다음으로 */
 function tutorTurnSettle(t) {
@@ -2529,6 +2820,8 @@ function tutorTurnSettle(t) {
   if (t.user && !t.user.recorded && t.conv === tutorConvId) tutorUserTurnDone(t.user, true);
   const cur = tutorTurn === t;
   if (cur) { tutorTurn = null; if (!tutorPreview) tutorSpeaking = false; }
+  clearInterval(t.subTimer);
+  tutorBargeEnd(!t.cut);
   if (!t.cut) tutorReconnects = 0;
   if (t.conv !== tutorConvId || !cur) return;
   const missed = (t.held || t.pauseCut) && t.bubble && t.bubble._pcm ? t.bubble : null;   // 멈춘 동안 온(끊긴) 튜터 말
@@ -2550,6 +2843,8 @@ function tutorCutTutor(byUser = true) {
     t.cut = true;
     if (byUser) t.userCut = true; else if (!t.userCut) t.pauseCut = true;
     if (t.ex && t.ex.then) { const f = t.ex.then; t.ex.then = null; f(false); }
+    tutorSubPaint(t);
+    if (t.said && t.msg) t.msg.content = tutorHeardPart(t);
   }
   tutorSilenceAll();
   tutorDeviceTalking = false;
@@ -2598,16 +2893,21 @@ function tutorLiveListen() {
 /** 내 소리를 튜터에게 보낼지 (끄면 모아 둔 소리를 마저 보내고, 자동 모드면 '소리 끝' 알림) */
 function tutorSetListening(on) {
   const c = tutorLive;
+  if (!on) tutorOverlapAt = 0;
   if (on) {
     if (tutorListening || !c) return;
     tutorListening = true; tutorListenAt = Date.now();
     tutorUttVoiceMs = 0; tutorMicBufN = 0; tutorUttHinted = false; tutorPreRoll = [];
+    tutorSoftAt = tutorLoudAt = tutorMicClock; tutorUttLevel = 0; tutorNodAt = 0;
+    tutorAwait = null; tutorResumedAt = 0;
     setTutorStatus(tutorListenMsg(), "listening");
-    tutorArmQuiet();
+    tutorArmQuiet(); tutorArmHelp();
+    tutorFeedRing();                                   // 듣기를 켜기 직전에 이미 말하기 시작했으면 그 첫소리부터
     return;
   }
   if (!tutorListening) return;
   tutorListening = false;
+  clearTimeout(tutorHelpTimer);
   tutorSendGlow(false);
   tutorMicFlush();
   if (c && c.sentAudio && !c.manual) tutorLiveSend({ realtimeInput: { audioStreamEnd: true } });
@@ -2624,10 +2924,171 @@ function tutorManualSend() {
   tutorSendGlow(false);
   if (c.manual) { if (c.activity) { tutorLiveSend({ realtimeInput: { activityEnd: {} } }); c.activity = false; } }
   else if (c.sentAudio) tutorLiveSend({ realtimeInput: { audioStreamEnd: true } });
-  c.sentAudio = false; tutorPreRoll = [];
-  clearTimeout(tutorQuietTimer);
+  const sent = c.sentAudio || c.manual;
+  c.sentAudio = false; tutorPreRoll = []; tutorRing = [];
+  clearTimeout(tutorQuietTimer); clearTimeout(tutorHelpTimer); clearTimeout(tutorFlushTimer);
+  if (tutorUttLevel) tutorMyLevel = tutorMyLevel ? tutorMyLevel * 0.7 + tutorUttLevel * 0.3 : tutorUttLevel;
+  tutorAwait = c.manual ? null : { voice: 0, from: 0 };
   tutorSetBusy(true);
   tutorWaitReply();
+  // '소리 끝' 알림을 놓치는 일에 대비: 조금 지나도 대답이 없으면 조용한 소리를 보내 말이 끝났다는 걸 구글이 직접 알아채게 한다
+  const gen = tutorLiveGen;
+  if (sent && !c.manual) tutorFlushTimer = setTimeout(() => {
+    if (gen !== tutorLiveGen || !tutorAwait || tutorTurn || tutorListening) return;
+    const quiet = tutorB64(new Uint8Array(3200));
+    for (let ms = tutorEndWait().cap + 400; ms > 0; ms -= 100) tutorLiveSend({ realtimeInput: { audio: { data: quiet, mimeType: TUTOR_LIVE_IN } } });
+  }, 2200);
+}
+/** 내 말이 끝났는지 본다 (자동 보내기, 마이크 소리 조각마다): 받아쓴 글이 끝난 문장 같으면 조금만, 덜 끝난 것 같으면 더 기다렸다가 보낸다.
+ *  사람도 "I went to the…" 뒤에는 기다리고 "I went to the park." 뒤에는 바로 대답한다 */
+function tutorEndCheck() {
+  const c = tutorLive;
+  if (!c || !c.ready || c.manual || tutorUttVoiceMs < 200) return;
+  const quiet = tutorMicClock - tutorSoftAt, far = tutorMicClock - tutorLoudAt, w = tutorEndWait();
+  if (quiet < w.done && far < w.mid + 300) return;
+  const u = tutorUserTurn, text = u ? tutorCleanHeard(u.text + (u.interim ? " " + u.interim : "")) : "", now = Date.now();
+  if (!text && tutorUttVoiceMs < 450) return;            // 짧은 잡음일 수 있다: 구글이 판단하게 둔다
+  const st = !text ? "mid" : tutorPractice ? (tutorCovers(text, tutorPractice.target) >= 0.85 ? "done" : "mid") : tutorUttState(text);
+  const fresh = u && now - u.at >= 200 && u.at >= now - quiet - 600;   // 글이 내 말끝까지 따라왔고 더 늘지 않는다
+  const need = st === "hang" ? w.cap : st === "done" && fresh ? w.done : w.mid;
+  if (quiet >= need || (st !== "hang" && far >= Math.max(need, w.mid) + 300)) tutorManualSend();   // (주변이 시끄러워 조용한 때를 못 잡으면 또렷한 말소리가 끊긴 때로)
+}
+/** 듣지 않는 동안 모아 둔 소리 가운데 내 말의 첫소리를 보낸다 (튜터 목소리가 섞인 앞부분은 빼고) */
+function tutorFeedRing() {
+  const ring = tutorRing, over = tutorOverlapAt, c = tutorLive;
+  tutorRing = []; tutorOverlapAt = 0;
+  if (!ring.length || !c) return;
+  let fr = ring;
+  if (over) fr = ring.filter(x => x.at > over - 200);
+  else {
+    const tail = (typeof NeuralTTS !== "undefined" ? NeuralTTS.outputLatencyMs() : 0) + (tutorEnv().android ? 160 : 60);
+    fr = ring.filter(x => x.at > tutorRingSpk + tail);
+    const i = fr.findIndex(x => x.loud);
+    if (i < 0 || fr.reduce((a, x) => a + (x.loud ? x.ms : 0), 0) < 80) return;
+    fr = fr.slice(Math.max(0, i - 2));
+  }
+  if (!fr.length) return;
+  if (c.manual && !c.activity && tutorLiveSend({ realtimeInput: { activityStart: {} } })) c.activity = true;
+  fr.forEach(x => { if (x.loud) tutorUttVoiceMs += x.ms; tutorMicPush(x.f); });
+  tutorSoftAt = tutorLoudAt = tutorMicClock;
+  if (tutorUttVoiceMs >= 150) tutorUserSpeaking();
+}
+/** 한참 말이 없으면 (뭐라고 할지 막혔을 때) 튜터가 더 쉽게 다시 물어봐 준다. 내가 한 번 말할 때마다 한 번만 */
+function tutorArmHelp(more = 0) {
+  clearTimeout(tutorHelpTimer);
+  if (!tutorListening || tutorHelped || tutorPractice || !tutorSaidLines.length || (tutorLive && tutorLive.manual)) return;
+  const gen = tutorLiveGen, ms = { short: 9000, normal: 11000, long: 16000 }[tutorEndWaitId()] + more;
+  tutorHelpTimer = setTimeout(() => {
+    if (gen !== tutorLiveGen || !tutorListening || tutorHelped || tutorPractice || tutorHeardSomething() || Date.now() - tutorVoiceAt < 3000) return;
+    tutorHelped = true;
+    tutorLiveSay(TUTOR_HELP_NOTE, { kind: "nudge" });
+  }, ms);
+}
+// ----- 말로 끼어들기 -----
+// 튜터가 말하는 동안에도 마이크를 들어 보고, 내가 말을 시작하면 튜터가 목소리를 낮추고 → 정말 내 말이면 멈추고 듣는다.
+// 스피커에서 나온 튜터 목소리가 마이크로 다시 들어오는 것(에코)과는 이렇게 가린다:
+//  ① 나가는 소리 크기에 비해 마이크 소리가 얼마나 큰지(크기 비율)와 얼마나 늦게 들어오는지를 익혀 두고, 그보다 훨씬 크면 '누가 말하나?' 의심한다
+//  (안드로이드는 그 전에 에코 지우개로 튜터 목소리를 마이크 소리에서 뺀다. 덜 빠진 만큼만 가리면 된다)
+//  ② 튜터 목소리를 확 낮춰 본다: 에코였으면 마이크 소리도 같이 작아지고, 내 말이면 그대로다. 짧은 맞장구("yeah")였으면 목소리를 되돌려 이어 말한다
+const tutorBargePref = () => { try { return localStorage.getItem("tutorBarge") !== "off"; } catch (e) { return true; } };
+const TUTOR_BARGE = { sus: 130, settle: 90, look: 260, cool: 700, duck: 0.2 };
+const tutorEcho = { gain: 0, learn: 600, safe: 1.7, outs: [], mics: [], lag: -1, k: 0, sus: 0, susAt: 0, sum: 0, duck: null, cool: 0, fails: 0, aec: false };
+/** 지금 튜터 말을 내가 말로 끊을 수 있는지 (따라 할 문장을 읽어 줄 때는 같이 말하기도 하니 끊지 않는다) */
+function tutorBargeReady() {
+  const t = tutorTurn;
+  return !!t && !t.cut && !t.played && !!t.player && t.kind !== "say" && t.kind !== "practice" && t.kind !== "ko" && tutorSpeaking && tutorCallActive && tutorBargePref() &&
+    !tutorHold && !tutorHelping && !tutorPractice && !tutorPreview && !document.hidden && !tutorTypingNow() && !tutorSheetOpen() && tutorEcho.fails < 4;
+}
+function tutorBargeCheck(rms, ms) {
+  const e = tutorEcho, now = performance.now(), lat = Math.min(350, NeuralTTS.outputLatencyMs());
+  e.outs.push(NeuralTTS.playedLevel()); e.mics.push(rms);
+  if (e.outs.length > 60) { e.outs.shift(); e.mics.shift(); }
+  const d = e.duck, n = e.outs.length;
+  if (!d && ++e.k % 12 === 0) e.lag = tutorEchoLag(e.outs, e.mics);
+  // 지금 마이크에 들어올 튜터 목소리 크기: 늦는 시간을 알면 그때 나간 소리 앞뒤만, 모르면 넉넉히 최근 0.3초 가운데 가장 큰 것
+  const span = e.lag >= 0 ? e.outs.slice(Math.max(0, n - 2 - e.lag), n - e.lag + 1) : e.outs.slice(-Math.ceil((320 + lat) / ms));
+  const out = Math.max(0, ...span), floor = Math.max(0.018, tutorNoise * 3.5, tutorMyLevel * 0.3);
+  if (d) {                                             // ② 낮춘 뒤: 마이크 소리도 같이 작아졌는지 본다
+    if (now < d.from) return;
+    d.ms += ms; if (rms > Math.max(floor, d.pre * 0.45)) d.hit += ms;
+    if (d.ms < TUTOR_BARGE.look) return;
+    const mine = d.hit >= d.ms * 0.5;
+    tutorDuckEnd(!mine);
+    if (mine) { e.safe = Math.max(1.6, e.safe * 0.9); tutorBargeIn(); return; }
+    if (e.aec) e.gain = Math.max(e.gain, d.pre / Math.max(0.01, d.out));   // 에코가 덜 빠진 때였다: 다시 잘 빠질 때까지 둔하게
+    e.safe = Math.min(4, e.safe * 1.2); e.fails++; e.cool = now + TUTOR_BARGE.cool;
+    return;
+  }
+  const r = out > 0.008 ? rms / out : 0;
+  if (e.learn > 0) { if (r) { e.learn -= ms; e.gain = Math.max(e.gain, r); } return; }   // 처음 0.6초: 에코 크기를 익힌다
+  if (now < e.cool) return;
+  if (rms > Math.max(floor, e.gain * out * e.safe)) {  // ① 에코라기엔 너무 크다
+    if (!e.sus) { e.susAt = tutorMicClock - ms; e.sum = 0; e.n = 0; }
+    e.sus += ms; e.sum += rms; e.n++;
+  } else {
+    e.sus = Math.max(0, e.sus - ms * 0.7);
+    if (out > 0.02) e.gain = Math.max(e.gain * (e.aec ? 0.993 : 0.998), Math.min(r, e.gain * 1.3 + 0.01));
+  }
+  if (e.sus < TUTOR_BARGE.sus) return;
+  NeuralTTS.setVolume(TUTOR_BARGE.duck, 40);
+  e.duck = { pre: e.sum / e.n, out, from: now + 40 + lat + TUTOR_BARGE.settle, ms: 0, hit: 0, timer: setTimeout(() => tutorDuckEnd(true), 1500) };
+}
+/** 나간 소리와 마이크 소리의 크기 변화가 가장 잘 맞는 늦음 (소리 조각 수, 잘 안 맞으면 -1 — 에코가 거의 없을 때) */
+function tutorEchoLag(o, m) {
+  let best = -1, top = 0.6;
+  for (let lag = 0; lag <= 9; lag++) {
+    const n = o.length - lag; if (n < 20) break;
+    let so = 0, sm = 0; for (let i = 0; i < n; i++) { so += o[i]; sm += m[i + lag]; }
+    so /= n; sm /= n;
+    let a = 0, b = 0, c = 0; for (let i = 0; i < n; i++) { const x = o[i] - so, y = m[i + lag] - sm; a += x * y; b += x * x; c += y * y; }
+    const r = b && c ? a / Math.sqrt(b * c) : 0;
+    if (r > top) { top = r; best = lag; }
+  }
+  return best;
+}
+/** 낮춘 목소리를 되돌린다 (마이크가 갑자기 멈춰도 작은 소리로 남지 않게 시간도 잰다) */
+function tutorDuckEnd(restore) {
+  const d = tutorEcho.duck; if (!d) return;
+  clearTimeout(d.timer); tutorEcho.duck = null; tutorEcho.sus = 0;
+  if (restore) NeuralTTS.setVolume(1, 180);
+}
+/** 내가 말로 끼어들었다: 튜터를 멈추고, 내가 말하기 시작한 때부터 보낸다 */
+function tutorBargeIn() {
+  const from = tutorEcho.susAt;
+  tutorCutTutor();
+  try { localStorage.setItem("tutorBargeTip", "9"); } catch (e) {}   // 쓸 줄 안다: 안내는 그만
+  if (!tutorMicIn || !tutorCanListen()) { tutorAfterSpeak(); return; }
+  tutorOverlapAt = from;
+  tutorSetListening(true);
+}
+/** 튜터 차례가 끝났다 (natural: 끊기지 않고 끝까지): 끝나 갈 때 내가 말하기 시작했으면 그때부터 듣는다 */
+function tutorBargeEnd(natural) {
+  const e = tutorEcho;
+  tutorOverlapAt = natural && (e.duck || e.sus >= 80) ? e.susAt : 0;
+  tutorDuckEnd(false);
+  e.sus = 0; e.outs = []; e.mics = []; e.fails = 0; e.cool = 0;
+}
+/** 처음 몇 번은 말로 끼어들 수 있다고 알려 준다 */
+function tutorBargeTipLeft() {
+  if (!tutorBargePref() || tutorSendManual() || tutorMicDenied || tutorNoMic) return false;
+  try { const n = +localStorage.getItem("tutorBargeTip") || 0; if (n >= 4) return false; localStorage.setItem("tutorBargeTip", String(n + 1)); return true; } catch (e) { return false; }
+}
+function changeTutorBarge(on) {
+  try { if (on) localStorage.removeItem("tutorBarge"); else localStorage.setItem("tutorBarge", "off"); } catch (e) {}
+  tutorEcho.fails = 0;
+  renderTutorToggles();
+}
+/** 보낸 뒤 대답을 기다리는 동안 내가 말을 이어 가면: 아직 다 말한 게 아니었다 → 다시 듣는다 */
+function tutorKeepTalkCheck(rms, ms, loud) {
+  const a = tutorAwait;
+  if (loud && rms > tutorMyLevel * 0.35) { if (!a.voice) a.from = tutorMicClock - ms; a.voice += ms; } else a.voice = Math.max(0, a.voice - ms * 0.6);
+  if (a.voice < 220 || tutorKeeps >= 3 || !tutorCanListen()) return;
+  tutorKeeps++;
+  clearTimeout(tutorReplyTimer); clearTimeout(tutorFlushTimer);
+  tutorSetBusy(false);
+  tutorOverlapAt = a.from;
+  tutorSetListening(true);
+  tutorResumedAt = Date.now();
 }
 /** 듣기를 쉬고 마이크를 놓는다 (다시 들을 때 켠다) */
 function tutorRest(msg) {
@@ -2648,12 +3109,79 @@ function tutorArmQuiet() {
     tutorRest(`준비되면 ${tutorName()}를 눌러 주세요`);
   }, tutorQuietMs());
 }
+// 에코 지우개 (안드로이드): 튜터가 낸 소리(ref)를 알고 있으니, 그 소리가 방을 돌아 마이크에 어떻게 들어오는지 배워서 마이크 소리에서 뺀다.
+// (브라우저의 에코 제거를 켜면 안드로이드가 '통화' 소리로 바뀌어 음량 버튼이 안 먹는다 → 직접 한다). 튜터가 조용할 때는 마이크 소리를 그대로 지나가게 한다
+// 방식: 주파수 영역 적응 필터 (블록 512개 = 0.032초씩, 최대 약 0.45초 늦게 오는 에코까지)
+function tutorMakeAec() {
+  const RS = 0.8, KA = 0.999, N = 512, F = N * 2, P = 14, LOG = 10, cos = new Float32Array(N), sin = new Float32Array(N), rev = new Uint16Array(F);
+  for (let i = 0; i < N; i++) { cos[i] = Math.cos(2 * Math.PI * i / F); sin[i] = Math.sin(2 * Math.PI * i / F); }
+  for (let i = 0; i < F; i++) { let r = 0; for (let b = 0; b < LOG; b++) if (i & (1 << b)) r |= 1 << (LOG - 1 - b); rev[i] = r; }
+  const fft = (re, im, inv) => {
+    for (let i = 0; i < F; i++) { const j = rev[i]; if (j > i) { let t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; } }
+    for (let half = 1, st = N; half < F; half <<= 1, st >>= 1)
+      for (let i = 0; i < F; i += half << 1) for (let j = 0, k = 0; j < half; j++, k += st) {
+        const a = i + j, b = a + half, wr = cos[k], wi = inv ? sin[k] : -sin[k], xr = re[b] * wr - im[b] * wi, xi = re[b] * wi + im[b] * wr;
+        re[b] = re[a] - xr; im[b] = im[a] - xi; re[a] += xr; im[a] += xi;
+      }
+    if (inv) for (let i = 0; i < F; i++) { re[i] /= F; im[i] /= F; }
+  };
+  const H = N + 1, mir = (re, im) => { for (let i = 1; i < N; i++) { re[F - i] = re[i]; im[F - i] = -im[i]; } };   // (소리는 실수라 앞 반만 셈하고 뒤 반은 거울처럼 채운다)
+  const f = () => new Float32Array(F), X = Array.from({ length: P }, () => [f(), f()]), W = Array.from({ length: P }, () => [f(), f()]), V = Array.from({ length: P }, () => f().fill(0.3)), den = f(), noise = f(), yr = f(), yi = f(), er = f(), ei = f(), gr = f(), gi = f();
+  let bad = 0, head = 0, turn = 0, prev = new Float32Array(N), micQ = new Float32Array(N), refQ = new Float32Array(0), quiet = 99;   // (micQ 앞의 빈 한 블록: 에코가 기준 소리보다 먼저 오지 않게 마이크를 살짝 늦춘다)
+  const cat = (a, b) => { const c = new Float32Array(a.length + b.length); c.set(a); c.set(b, a.length); return c; };
+  const block = (x, d, out) => {
+    let s = 0; for (let i = 0; i < N; i++) s += x[i] * x[i];
+    quiet = s / N > 1e-8 ? 0 : quiet + 1;
+    if (quiet > P + 1) { prev.set(x); out.set(d); return; }   // 튜터가 조용한 지 오래: 마이크 그대로
+    head = (head + P - 1) % P;
+    const [xr, xi] = X[head]; xr.set(prev); xr.set(x, N); xi.fill(0); prev.set(x); fft(xr, xi);
+    yr.fill(0); yi.fill(0);
+    for (let p = 0; p < P; p++) {
+      const [ar, ai] = X[(head + p) % P], [wr, wi] = W[p];
+      for (let i = 0; i < H; i++) { yr[i] += ar[i] * wr[i] - ai[i] * wi[i]; yi[i] += ar[i] * wi[i] + ai[i] * wr[i]; }
+    }
+    mir(yr, yi); fft(yr, yi, true);
+    let de = 0, ee = 0;
+    for (let i = 0; i < N; i++) { out[i] = d[i] - yr[N + i]; de += d[i] * d[i]; ee += out[i] * out[i]; }
+    // 한동안 빼기 전보다 오히려 커졌으면 잘못 배운 것이니 처음부터 (말 사이 쉴 때 잠깐 커지는 것은 괜찮다)
+    bad = ee > de * 4 && ee > 1e-2 ? bad + 1 : Math.max(0, bad - 0.25);
+    if (bad > 12) { bad = 0; W.forEach(w => { w[0].fill(0); w[1].fill(0); }); V.forEach(v => v.fill(0.3)); out.set(d); return; }   // 잘못 배웠으면 처음부터
+    // 배우는 빠르기를 주파수·늦음마다 저절로 정한다 (칼만 필터): 아직 모르는 곳은 빨리, 내 말이 섞여 오차가 크면 천천히
+    er.fill(0); ei.fill(0); er.set(out, N); fft(er, ei);
+    den.fill(0);
+    for (let p = 0; p < P; p++) { const [ar, ai] = X[(head + p) % P], v = V[p]; for (let i = 0; i < H; i++) den[i] += v[i] * (ar[i] * ar[i] + ai[i] * ai[i]); }
+    for (let i = 0; i < H; i++) { noise[i] = noise[i] * RS + (er[i] * er[i] + ei[i] * ei[i]) * (1 - RS); den[i] = 1 / (den[i] * 0.5 + noise[i] + 1e-3); }
+    for (let p = 0; p < P; p++) {
+      const [ar, ai] = X[(head + p) % P], [wr, wi] = W[p], v = V[p];
+      for (let i = 0; i < H; i++) {
+        const g = v[i] * den[i]; wr[i] += g * (ar[i] * er[i] + ai[i] * ei[i]); wi[i] += g * (ar[i] * ei[i] - ai[i] * er[i]);
+        v[i] = Math.max(1e-7, KA * (1 - 0.5 * g * (ar[i] * ar[i] + ai[i] * ai[i])) * v[i] + (1 - KA) * (wr[i] * wr[i] + wi[i] * wi[i]));
+      }
+    }
+    for (let q = 0; q < 3; q++) {                        // 필터 길이 맞추기 (한 번에 세 조각씩 돌아가며)
+      const [wr, wi] = W[turn]; turn = (turn + 1) % P;
+      gr.set(wr); gi.set(wi); mir(gr, gi); fft(gr, gi, true); gr.fill(0, N); gi.fill(0); fft(gr, gi); wr.set(gr); wi.set(gi);
+    }
+  };
+  /** 마이크·기준 소리(같은 길이, 16kHz) → 에코를 뺀 마이크 소리. */
+  return (mic, ref) => {
+    micQ = cat(micQ, mic); refQ = cat(refQ, ref);
+    const n = Math.floor(Math.min(micQ.length, refQ.length) / N), out = new Float32Array(n * N);
+    for (let k = 0; k < n; k++) block(refQ.subarray(k * N, k * N + N), micQ.subarray(k * N, k * N + N), out.subarray(k * N, k * N + N));
+    micQ = micQ.slice(n * N); refQ = refQ.slice(n * N);
+    return out;
+  };
+}
 // 마이크 소리 모으기 (AudioWorklet: 0.04초씩 화면 쪽으로 보낸다. 못 쓰는 브라우저는 ScriptProcessor로)
+// 안드로이드는 스피커로 나가는 소리도 같은 시각에 맞춰 함께 모은다 (둘째 입력 → 에코 지우개의 기준)
 const TUTOR_MIC_WORKLET = `class TutorMic extends AudioWorkletProcessor {
-  constructor() { super(); this.buf = new Float32Array(2048); this.n = 0; }
+  constructor() { super(); this.buf = new Float32Array(2048); this.ref = new Float32Array(2048); this.n = 0; }
   process(inputs) {
-    const ch = inputs[0] && inputs[0][0];
-    if (ch) for (let i = 0; i < ch.length; i++) { this.buf[this.n++] = ch[i]; if (this.n === this.buf.length) { this.port.postMessage(this.buf.slice(0)); this.n = 0; } }
+    const ch = inputs[0] && inputs[0][0], rf = inputs[1] && inputs[1][0];
+    if (ch) for (let i = 0; i < ch.length; i++) {
+      this.buf[this.n] = ch[i]; this.ref[this.n++] = rf ? rf[i] : 0;
+      if (this.n === this.buf.length) { this.port.postMessage([this.buf.slice(0), this.ref.slice(0)]); this.n = 0; }
+    }
     return true;
   }
 }
@@ -2661,39 +3189,50 @@ registerProcessor("tutor-mic", TutorMic);`;
 /** 마이크를 켠다 (대화하는 동안 켜 두고, 보낼지만 정한다). 켜졌으면 true */
 function tutorMicStart() {
   if (tutorMicIn) return tutorMicIn.ready;
-  const m = { closed: false, stream: null, ctx: null, src: null, node: null, ready: null };
-  tutorMicIn = m;
+  const m = { closed: false, stream: null, ctx: null, src: null, node: null, ref: null, shared: false, ready: null };
+  const android = tutorEnv().android;
+  tutorMicIn = m; tutorRing = [];
   const drop = () => {
     try { if (m.node) { m.node.onaudioprocess = null; if (m.node.port) m.node.port.onmessage = null; m.node.disconnect(); } } catch (e) {}
     try { if (m.src) m.src.disconnect(); } catch (e) {}
+    try { if (m.ref && m.node) m.ref.disconnect(m.node); } catch (e) {}
     if (m.stream) m.stream.getTracks().forEach(t => t.stop());
-    if (m.ctx && m.ctx.state !== "closed") m.ctx.close().catch(() => {});
+    if (m.ctx && !m.shared && m.ctx.state !== "closed") m.ctx.close().catch(() => {});
   };
   m.drop = drop;
   // 소리 장치는 먼저 만든다 (누른 순간 안에서 만들어야 켜지는 브라우저가 있다)
+  // 안드로이드는 튜터 목소리를 내는 장치를 같이 쓴다 (나간 소리와 마이크 소리의 시각이 딱 맞아야 에코를 뺄 수 있다)
   const Ctx = window.AudioContext || window.webkitAudioContext;
-  try { if (Ctx) { m.ctx = new Ctx(); if (m.ctx.state === "suspended") m.ctx.resume().catch(() => {}); } } catch (e) { m.ctx = null; }
+  if (android && typeof AudioWorkletNode !== "undefined") { try { m.ref = NeuralTTS.outNode(); if (m.ref) { m.ctx = m.ref.context; m.shared = true; } } catch (e) { m.ref = null; } }
+  try { if (Ctx && !m.ctx) { m.ctx = new Ctx(); if (m.ctx.state === "suspended") m.ctx.resume().catch(() => {}); } } catch (e) { m.ctx = null; }
   m.ready = (async () => {
     try {
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !m.ctx) { const e = new Error("no getUserMedia"); e.name = "NotSupportedError"; throw e; }
       // 안드로이드는 에코 제거를 켜면 '통화' 소리로 바뀌어 음량 버튼이 통화 음량만 바꾸고 미디어 음량이 안 바뀐다 → 끈다
-      // (튜터가 말하는 동안에는 내 소리를 보내지 않아서 에코 제거가 없어도 튜터 목소리가 다시 들어가지 않는다)
-      const android = tutorEnv().android;
+      // (튜터가 말하는 동안에는 내 소리를 보내지 않아서 튜터 목소리가 다시 들어가지 않는다. 말로 끼어드는지는 tutorMakeAec로 에코를 빼고 본다)
       m.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: !android, noiseSuppression: !android, autoGainControl: true, channelCount: 1 } });
       if (m.closed) { drop(); return false; }
       tutorMicDenied = false; tutorNoMic = false;
       const ctx = m.ctx;
       if (ctx.state === "suspended") await ctx.resume().catch(() => {});
       m.src = ctx.createMediaStreamSource(m.stream);
-      const rs = tutorResampler(ctx.sampleRate, 16000);
-      const feed = f => { if (!m.closed && tutorMicIn === m) tutorMicFrame(rs(f)); };
+      const rs = tutorResampler(ctx.sampleRate, 16000), rs2 = tutorResampler(ctx.sampleRate, 16000);
+      let aec = m.ref ? tutorMakeAec() : null;
+      tutorEcho.aec = false; tutorEcho.gain = 0; tutorEcho.learn = 600; tutorEcho.lag = -1;
+      const feed = (f, ref) => {
+        if (m.closed || tutorMicIn !== m) return;
+        let x = rs(f);
+        if (aec && ref) { const y = rs2(ref); try { x = aec(x, y); } catch (e) { console.warn("에코 지우개를 못 써서 그대로", e); aec = null; tutorEcho.aec = false; } }
+        tutorMicFrame(x);
+      };
       if (ctx.audioWorklet && typeof AudioWorkletNode !== "undefined") {
         try {
           const url = URL.createObjectURL(new Blob([TUTOR_MIC_WORKLET], { type: "application/javascript" }));
-          try { await ctx.audioWorklet.addModule(url); } finally { URL.revokeObjectURL(url); }
+          try { if (!ctx.tutorMicReady) await ctx.audioWorklet.addModule(url); ctx.tutorMicReady = true; } finally { URL.revokeObjectURL(url); }   // (한 장치에 한 번만)
           if (m.closed) { drop(); return false; }
-          const node = new AudioWorkletNode(ctx, "tutor-mic");
-          node.port.onmessage = e => feed(e.data);
+          const node = new AudioWorkletNode(ctx, "tutor-mic", { numberOfInputs: 2 });
+          node.port.onmessage = e => feed(e.data[0], e.data[1]);
+          if (m.ref) { m.ref.connect(node, 0, 1); tutorEcho.aec = true; }
           m.src.connect(node); node.connect(ctx.destination);   // (소리는 내지 않는다)
           m.node = node;
         } catch (e) { console.warn("AudioWorklet을 못 써서 ScriptProcessor로", e); m.node = null; }
@@ -2745,15 +3284,34 @@ function tutorResampler(from, to) {
   };
 }
 /** 16kHz 마이크 소리 조각: 말소리인지 보고(듣기 막대·조용할 때 판단), 듣는 중이면 0.1초씩 모아 보낸다.
- *  직접 보내기는 말소리가 들릴 때 '말 시작'을 알리고 그 직전 0.4초부터 보낸다 (조용한 소리를 쌓지 않게) */
+ *  직접 보내기는 말소리가 들릴 때 '말 시작'을 알리고 그 직전 0.4초부터 보낸다 (조용한 소리를 쌓지 않게).
+ *  듣지 않는 동안에는 보내지 않고 마지막 1초만 들고 있으면서, 내가 끼어드는지·말을 이어 가는지 본다 */
 function tutorMicFrame(f) {
   if (!f.length) return;
   let s = 0; for (let i = 0; i < f.length; i++) s += f[i] * f[i];
-  const rms = Math.sqrt(s / f.length);
-  tutorNoise = !tutorNoise ? rms : rms < tutorNoise ? tutorNoise * 0.9 + rms * 0.1 : tutorNoise * 0.998 + rms * 0.002;   // 주변 소리: 조용한 쪽을 따라간다
-  if (!tutorListening) return;
+  const rms = Math.sqrt(s / f.length), ms = f.length / 16;
+  tutorMicClock += ms;
+  tutorNoise = !tutorNoise ? rms : rms < tutorNoise ? tutorNoise * 0.9 + rms * 0.1 : tutorSpeaking ? tutorNoise : tutorNoise * 0.998 + rms * 0.002;   // 주변 소리: 조용한 쪽을 따라간다 (튜터 목소리에 물들지 않게)
   const loud = rms > Math.max(0.012, tutorNoise * 3);
-  if (loud) { tutorUttVoiceMs += f.length / 16; tutorHearPulse(); if (tutorUttVoiceMs >= 150) tutorUserSpeaking(); }
+  if (!tutorListening) {
+    if (tutorSpeaking) tutorRingSpk = tutorMicClock;
+    tutorRing.push({ f, ms, at: tutorMicClock, loud });
+    let n = tutorRing.reduce((a, x) => a + x.ms, 0);
+    while (n > 1200 && tutorRing.length > 1) n -= tutorRing.shift().ms;
+    if (tutorAwait && !tutorTurn) tutorKeepTalkCheck(rms, ms, loud);
+    else if (tutorBargeReady()) tutorBargeCheck(rms, ms);
+    else if (tutorEcho.duck) tutorDuckEnd(true);
+    return;
+  }
+  if (loud) {
+    tutorUttVoiceMs += ms; tutorLoudAt = tutorMicClock; tutorUttLevel = Math.max(rms, tutorUttLevel * 0.985);
+    tutorHearPulse(); if (tutorUttVoiceMs >= 150) tutorUserSpeaking();
+  }
+  if (loud || rms > Math.max(0.005, tutorNoise * 1.8, tutorUttLevel * 0.1)) tutorSoftAt = tutorMicClock;
+  else if (tutorUttVoiceMs > 1200 && tutorMicClock - tutorSoftAt > 240 && tutorNodAt < tutorSoftAt) {   // 말 사이 쉴 때 끄덕인다 (사람이 맞장구치는 때)
+    tutorNodAt = tutorMicClock;
+    if (typeof TutorAvatar !== "undefined") TutorAvatar.act("listen");
+  }
   const c = tutorLive;
   if (c && c.manual && !c.activity) {
     tutorPreRoll.push(f);
@@ -2766,6 +3324,7 @@ function tutorMicFrame(f) {
     return;
   }
   tutorMicPush(f);
+  tutorEndCheck();
 }
 function tutorMicPush(f) {
   if (!tutorMicBuf) tutorMicBuf = new Int16Array(1600);
@@ -2843,7 +3402,9 @@ function tutorLiveDropped(conn, ev) {
   console.warn("Gemini Live 연결 끊김", ev && ev.code, ev && ev.reason);
   if (geminiKeyProblem(e)) e = new GeminiError("연결이 끊겼어요", 503, "DROPPED");
   tutorLive = null;
-  tutorListening = false; tutorPreRoll = [];
+  const resting = !tutorListening && !tutorTurn && !tutorSpeaking && !tutorExpect.length && !tutorOutbox.length && !tutorAwait && !tutorMicIn;
+  tutorListening = false; tutorPreRoll = []; tutorAwait = null; tutorResumedAt = 0;
+  clearTimeout(tutorHelpTimer); clearTimeout(tutorFlushTimer);
   clearTimeout(conn.renewTimer); clearTimeout(tutorQuietTimer); clearTimeout(tutorReplyTimer);
   const t = tutorTurn;
   if (t && !t.done) tutorTurnGenDone(t);               // 받은 데까지 말풍선으로 (받은 소리는 끝까지 튼다)
@@ -2854,6 +3415,7 @@ function tutorLiveDropped(conn, ev) {
   lost.forEach(x => { if (x.then) { const f = x.then; x.then = null; f(false); } });
   if (!tutorTurn) tutorSetBusy(false);
   if (!tutorCallActive || !tutorPageVisible() || document.hidden) return;   // 돌아오면 다시 연결한다
+  if (resting && !tutorLiveRetry && !geminiSetupKind(e) && e.status !== 429) return;   // 쉬는 동안 구글이 닫았다 (2분 동안 아무것도 안 보내면 닫는다): 튜터를 누르거나 글을 보내면 그때 다시 잇는다
   if (geminiSetupKind(e) || e.status === 429 || tutorReconnects >= 2 || navigator.onLine === false) { tutorLiveFailed(e); return; }
   tutorReconnects++;
   if (!tutorSpeaking) setTutorStatus("연결이 잠깐 끊겼어요 · 다시 잇는 중…", "thinking");
@@ -2864,7 +3426,7 @@ function tutorLiveRenewSoon(conn) {
   if (conn.renewTimer) return;
   const tick = () => {
     if (conn !== tutorLive) return;
-    if (tutorTurn || tutorSpeaking || tutorExpect.length || tutorOutbox.length || tutorUserTurn || conn.activity || (tutorListening && Date.now() - tutorVoiceAt < 1500)) { conn.renewTimer = setTimeout(tick, 400); return; }
+    if (tutorTurn || tutorSpeaking || tutorExpect.length || tutorOutbox.length || tutorUserTurn || tutorAwait || conn.activity || (tutorListening && Date.now() - tutorVoiceAt < 1500)) { conn.renewTimer = setTimeout(tick, 400); return; }
     conn.renewTimer = 0;
     if (!tutorCallActive) return;
     const listen = tutorListening;
@@ -2878,7 +3440,8 @@ function tutorLiveRenewSoon(conn) {
 function tutorLivePause() {
   tutorHold = true;
   tutorSetListening(false);
-  clearTimeout(tutorQuietTimer); clearTimeout(tutorReplyTimer);
+  tutorAwait = null;
+  clearTimeout(tutorQuietTimer); clearTimeout(tutorReplyTimer); clearTimeout(tutorFlushTimer);
   if (tutorTurn || tutorSpeaking) tutorCutTutor(false);
   if (!tutorTurn && !tutorExpect.length && !tutorOutbox.length) tutorSetBusy(false);
   tutorMicStop();
@@ -2889,6 +3452,7 @@ function tutorLiveClose(forget, keepMic, keepPlaying) {
   const c = tutorLive; tutorLive = null;
   if (c) { c.closing = true; clearTimeout(c.renewTimer); try { c.ws.close(1000); } catch (e) {} }
   tutorListening = false; tutorMicBufN = 0; tutorPreRoll = [];
+  tutorAwait = null; tutorResumedAt = 0; tutorOverlapAt = 0; clearTimeout(tutorHelpTimer); clearTimeout(tutorFlushTimer); tutorDuckEnd(true);
   const lost = tutorExpect; tutorExpect = [];
   lost.forEach(x => { clearTimeout(x.timer); if (x.then) { const f = x.then; x.then = null; f(false); } });
   if (!keepPlaying) { tutorOutbox.forEach(x => { if (x.then) { const f = x.then; x.then = null; f(false); } }); tutorOutbox = []; }

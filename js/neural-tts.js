@@ -78,6 +78,39 @@ const NeuralTTS = (() => {
   let currentSource = null;
   // 입모양(AI 튜터)용 소리 크기 측정기: 재생 소리를 그대로 통과시키며 크기만 잰다
   let analyser = null, levelBuf = null;
+  // 소리 낮추기(duck)와 실제로 나간 소리 크기(tap): AI 튜터가 말하는 중에 내가 끼어드는지 가려낼 때 쓴다
+  let duck = null, tap = null, tapBuf = null;
+  /** 소리가 지나는 길: 크기 재기(입모양) → 낮추기 → 나간 소리 재기 → 스피커 */
+  function outChain(ctx) {
+    if (!analyser && ctx.createAnalyser) {
+      try {
+        analyser = ctx.createAnalyser(); analyser.fftSize = 512; levelBuf = new Float32Array(analyser.fftSize);
+        duck = ctx.createGain(); tap = ctx.createAnalyser(); tap.fftSize = 2048; tapBuf = new Float32Array(tap.fftSize);
+        analyser.connect(duck); duck.connect(tap); tap.connect(ctx.destination);
+      } catch (e) {
+        try { if (analyser) analyser.disconnect(); } catch (e2) {}
+        analyser = duck = tap = null;
+      }
+    }
+    setVolume(1, 0);
+    return analyser || ctx.destination;
+  }
+  /** 스피커로 나가는 소리를 그대로 내주는 마디 (AI 튜터가 마이크 소리에서 튜터 목소리를 뺄 때 기준으로 쓴다) */
+  function outNode() { const ctx = unlockAudio(); if (ctx && !tap) outChain(ctx); return tap; }
+  /** 지금 나는 소리를 부드럽게 낮추거나(0.2) 되돌린다(1). 새로 재생하면 저절로 1 */
+  function setVolume(v, ms) {
+    if (!duck || !audioCtx) return;
+    const g = duck.gain, t = audioCtx.currentTime;
+    try { g.cancelScheduledValues(t); g.setValueAtTime(ms ? g.value : v, t); if (ms) g.linearRampToValueAtTime(v, t + ms / 1000); } catch (e) { g.value = v; }
+  }
+  /** 방금(약 0.04초) 실제로 나간 소리의 크기 (낮춘 것까지 반영) */
+  function playedLevel() {
+    if (!tap || !currentSource || !tap.getFloatTimeDomainData) return 0;
+    tap.getFloatTimeDomainData(tapBuf);
+    let sum = 0;
+    for (let i = 0; i < tapBuf.length; i++) sum += tapBuf[i] * tapBuf[i];
+    return Math.sqrt(sum / tapBuf.length);
+  }
 
   /** 사용자가 누른 순간(사용자 동작 안)에 불러야 아이폰에서 소리가 난다 */
   function unlockAudio() {
@@ -97,15 +130,8 @@ const NeuralTTS = (() => {
     buf.copyToChannel(wav, 0);
     const src = ctx.createBufferSource();
     src.buffer = buf;
-    if (!analyser && ctx.createAnalyser) {
-      try {
-        analyser = ctx.createAnalyser();
-        analyser.fftSize = 512;
-        analyser.connect(ctx.destination);
-        levelBuf = new Float32Array(analyser.fftSize);
-      } catch (e) { analyser = null; }
-    }
-    src.connect(analyser || ctx.destination);
+    const out = outChain(ctx);
+    src.connect(out);
     currentSource = src;
     return new Promise((resolve) => {
       src.onended = () => {
@@ -123,14 +149,7 @@ const NeuralTTS = (() => {
     const ctx = unlockAudio();
     stopAudio();
     if (!ctx) return { push() {}, end() {}, done: Promise.resolve(false) };
-    if (!analyser && ctx.createAnalyser) {
-      try {
-        analyser = ctx.createAnalyser();
-        analyser.fftSize = 512;
-        analyser.connect(ctx.destination);
-        levelBuf = new Float32Array(analyser.fftSize);
-      } catch (e) { analyser = null; }
-    }
+    const out = outChain(ctx);
     const LEAD = 0.06;                                   // 조각 사이가 끊기지 않게 살짝 앞서 예약
     const sources = new Set();
     let nextTime = 0, ended = false, stopped = false, resolveDone, guard = null;
@@ -160,7 +179,7 @@ const NeuralTTS = (() => {
         buf.copyToChannel(samples, 0);
         const src = ctx.createBufferSource();
         src.buffer = buf;
-        src.connect(analyser || ctx.destination);
+        src.connect(out);
         const at = Math.max(nextTime, ctx.currentTime + LEAD);
         nextTime = at + buf.duration;
         sources.add(src);
@@ -205,7 +224,7 @@ const NeuralTTS = (() => {
 
   return {
     VOICES, isSupported, isReady, tooSlow, downloadMB, pairOf, download, cancelDownload, remove,
-    isLoaded, ensureLoaded, shutdown, synthesize, cancelBefore, unlockAudio, play, playStream, stopAudio, outputLevel, suspendAudio,
+    isLoaded, ensureLoaded, shutdown, synthesize, cancelBefore, unlockAudio, play, playStream, stopAudio, outputLevel, playedLevel, outNode, setVolume, suspendAudio,
     isPlaying: () => !!currentSource,   // 지금 실제로 소리를 내는 중인지 (튜터 말하는 영상용)
     // 재생 장치가 내보낸 소리가 실제로 귀에 들리기까지 걸리는 시간 (ms, 블루투스면 길다) — 입술 싱크를 여기에 맞춘다
     outputLatencyMs: () => audioCtx ? ((audioCtx.outputLatency || 0) + (audioCtx.baseLatency || 0)) * 1000 : 0,
